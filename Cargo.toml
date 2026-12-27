@@ -1,0 +1,40 @@
+[package]
+name = "sbctl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Manages SyncBridge hosts and their workers from a terminal"
+license = "MIT"
+repository = "https://github.com/syncbridge-io/sbctl"
+# Released as a program, not as a library: the name is another's on crates.io
+publish = false
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "wrap_help"] }
+jiff = "1.1"
+rpassword = "8"
+serde = { version = "1", features = ["derive"] }
+# A configuration goes back as it came: its order, and its numbers' digits
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+# The certificates of the system: a site may have its own
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip", "win-system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+
+# In Rust alone, so that no libdbus is needed
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[dev-dependencies]
+tempfile = "3"
+tiny_http = "0.12"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
