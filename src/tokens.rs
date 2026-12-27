@@ -10,7 +10,7 @@ use crate::error::{Exit, Failure, Result};
 
 /// What an access token begins with
 pub const PREFIX: &str = "sbpat_";
-const SERVICE: &str = "sbctl";
+const SERVICE: &str = "sbgate";
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Config {
@@ -120,7 +120,7 @@ impl Tokens {
         self.config.tokens.get(name).cloned().ok_or_else(|| {
             Failure::new(
                 Exit::NoToken,
-                format!("No token is kept as \"{name}\" (sbctl token list)"),
+                format!("No token is kept as \"{name}\" (sbgate token list)"),
             )
         })
     }
@@ -172,13 +172,13 @@ pub fn api(named: Option<&str>) -> Result<Api> {
         (None, None) if tokens.config.tokens.is_empty() => {
             return Err(Failure::new(
                 Exit::NoToken,
-                "No access token: make one in Console (Account settings > Access tokens), then run: sbctl token add",
+                "No access token: make one in Console (Account settings > Access tokens), then run: sbgate token add",
             ));
         }
         (None, None) => {
             return Err(Failure::new(
                 Exit::NoToken,
-                "No token is in use: sbctl token use <name>, or --as <name>",
+                "No token is in use: sbgate token use <name>, or --as <name>",
             ));
         }
     };
@@ -225,13 +225,13 @@ fn keep_in_keychain(name: &str, url: &str, token: &str) -> bool {
         .is_ok_and(|kept| kept == token)
 }
 
-/// `SBCTL_STORE=file`: the keychain left alone
+/// `SBGATE_STORE=file`: the keychain left alone
 fn file_alone() -> bool {
-    variable("SBCTL_STORE").as_deref() == Some("file")
+    variable("SBGATE_STORE").as_deref() == Some("file")
 }
 
 fn folder() -> Result<PathBuf> {
-    if let Some(dir) = variable("SBCTL_CONFIG_DIR") {
+    if let Some(dir) = variable("SBGATE_CONFIG_DIR") {
         return Ok(dir.into());
     }
     let base = if cfg!(windows) {
@@ -241,8 +241,8 @@ fn folder() -> Result<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| Some(PathBuf::from(variable("HOME")?).join(".config")))
     };
-    base.map(|b| b.join("sbctl"))
-        .ok_or_else(|| Failure::failed("No folder to keep tokens in: set SBCTL_CONFIG_DIR"))
+    base.map(|b| b.join("sbgate"))
+        .ok_or_else(|| Failure::failed("No folder to keep tokens in: set SBGATE_CONFIG_DIR"))
 }
 
 fn read_json<T: Default + DeserializeOwned>(file: &Path) -> Result<T> {

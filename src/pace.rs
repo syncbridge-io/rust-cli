@@ -4,7 +4,7 @@ use std::time::Duration;
 /// many times. A released program reads no such thing.
 pub fn paced(time: Duration) -> Duration {
     #[cfg(debug_assertions)]
-    if let Some(faster) = std::env::var("SBCTL_TEST_FASTER")
+    if let Some(faster) = std::env::var("SBGATE_TEST_FASTER")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|v| *v > 0)

@@ -164,7 +164,7 @@ impl Stand {
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_sbctl"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sbgate"));
         let system: Vec<_> = ["SYSTEMROOT", "PATH", "LLVM_PROFILE_FILE"]
             .into_iter()
             .filter_map(|n| Some((n, std::env::var_os(n)?)))
@@ -173,10 +173,10 @@ impl Stand {
             .env_clear()
             .envs(system)
             .env("HOME", self.dir.path())
-            .env("SBCTL_CONFIG_DIR", self.dir.path().join("sbctl"))
+            .env("SBGATE_CONFIG_DIR", self.dir.path().join("sbgate"))
             /* Never the keychain of whoever runs the tests */
-            .env("SBCTL_STORE", "file")
-            .env("SBCTL_TEST_FASTER", "20")
+            .env("SBGATE_STORE", "file")
+            .env("SBGATE_TEST_FASTER", "20")
             .env("TZ", "UTC")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

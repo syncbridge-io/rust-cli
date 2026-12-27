@@ -64,10 +64,10 @@ fn keeps_a_token_and_uses_it() {
         .unwrap()
         .into();
     gone.code(0);
-    let secrets = std::fs::read_to_string(s.dir.path().join("sbctl/secrets.json")).unwrap();
+    let secrets = std::fs::read_to_string(s.dir.path().join("sbgate/secrets.json")).unwrap();
     assert!(!secrets.contains(TOKEN));
     let none: Ran = s.command(&["hosts"]).output().unwrap().into();
-    assert!(none.code(4).err.contains("sbctl token add"));
+    assert!(none.code(4).err.contains("sbgate token add"));
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn never_shows_a_token() {
         assert_eq!(ran.code, 2);
         assert!(ran.err.contains("Revoke that one"), "{}", ran.err);
     }
-    let config = std::fs::read_to_string(s.dir.path().join("sbctl/config.json")).unwrap();
+    let config = std::fs::read_to_string(s.dir.path().join("sbgate/config.json")).unwrap();
     assert!(!config.contains(TOKEN));
 }
 
@@ -115,7 +115,10 @@ fn keeps_the_file_to_its_user() {
             .mode()
             & 0o777
     };
-    assert_eq!((mode("sbctl"), mode("sbctl/secrets.json")), (0o700, 0o600));
+    assert_eq!(
+        (mode("sbgate"), mode("sbgate/secrets.json")),
+        (0o700, 0o600)
+    );
 }
 
 #[test]
@@ -125,7 +128,7 @@ fn keeps_none_that_is_not_taken() {
     add(&s, &["lab"], &wrong).code(4);
     add(&s, &["lab"], "something").code(4);
     add(&s, &["lab"], "").code(4);
-    assert!(!s.dir.path().join("sbctl").exists());
+    assert!(!s.dir.path().join("sbgate").exists());
 }
 
 #[test]
@@ -135,7 +138,7 @@ fn takes_the_token_s_own_name_and_no_name_twice() {
     let again = add(&s, &[], TOKEN).code(2);
     assert!(again.err.contains("\"Night checks\" is kept already"));
     let other = add(&s, &["other"], TOKEN).code(0);
-    assert!(other.out.contains("sbctl token use \"other\""));
+    assert!(other.out.contains("sbgate token use \"other\""));
     let used: Ran = s
         .command(&["token", "use", "other"])
         .output()

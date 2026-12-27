@@ -180,7 +180,7 @@ fn follow(out: &Out, host: &Host, mut job: Value) -> Result<Value> {
                 let mut failure = Failure::new(
                     Exit::Unknown,
                     format!(
-                        "The install was begun, how it ended is not known: {}. See sbctl packages",
+                        "The install was begun, how it ended is not known: {}. See sbgate packages",
                         e.message.trim_end_matches('.')
                     ),
                 );

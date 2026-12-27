@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     {
         out.failure(&Failure::usage(
             "An access token is not given as an argument: it stays in the shell's history. \
-             Revoke that one in Console, make another, and give it to: sbctl token add",
+             Revoke that one in Console, make another, and give it to: sbgate token add",
         ));
         return ExitCode::from(Exit::Usage as u8);
     }

@@ -1,12 +1,12 @@
 [package]
-name = "sbctl"
+name = "sbgate"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Manages SyncBridge hosts and their workers from a terminal"
 license = "MIT"
-repository = "https://github.com/syncbridge-io/sbctl"
-# Released as a program, not as a library: the name is another's on crates.io
+repository = "https://github.com/syncbridge-io/sbgate"
+# Released as a program, not on crates.io
 publish = false
 
 [dependencies]

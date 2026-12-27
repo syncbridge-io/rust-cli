@@ -2,7 +2,7 @@
 
 ## Project
 
-`sbctl`: the command line for SyncBridge Console's management API (`/v1`), in Rust. One program with
+`sbgate`: the command line for SyncBridge Console's management API (`/v1`), in Rust. One program with
 no library of SyncBridge's in it: it turns commands into HTTP requests. Commands, exit codes and
 environment: [README.md](README.md).
 
@@ -12,7 +12,7 @@ environment: [README.md](README.md).
 - **Commits**: Conventional Commits. No `Co-Authored-By` line. Commit and push only when asked. Work
   goes to `dev`; `main` takes pull requests from `dev` only, merged with a merge commit.
 - **Checks** before a commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test`. With `SBCTL_API_REFERENCE=<reference.json>` the tests also hold what is sent to the
+  `cargo test`. With `SBGATE_API_REFERENCE=<reference.json>` the tests also hold what is sent to the
   API's own reference.
 - A handoff note between sessions goes to `.claude/local/handoff.md` (git-ignored); a new session
   reads it first.
@@ -26,5 +26,5 @@ environment: [README.md](README.md).
 - Nothing is guessed: a host or worker name that more than one has is refused.
 - What the API tells is cleaned of control characters before it reaches a terminal.
 - Tests run the real program against a stand-in (`tests/common`), with made-up tokens and
-  `SBCTL_STORE=file`: never the keychain of whoever runs them. Debug builds take
-  `SBCTL_TEST_FASTER` to shorten waits; released ones do not read it.
+  `SBGATE_STORE=file`: never the keychain of whoever runs them. Debug builds take
+  `SBGATE_TEST_FASTER` to shorten waits; released ones do not read it.

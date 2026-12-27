@@ -93,7 +93,7 @@ pub enum TokenAction {
         /// The API's address, if not SyncBridge's own
         #[arg(long)]
         url: Option<String>,
-        /// Reads it from standard input: `pass show lab | sbctl token add --stdin`
+        /// Reads it from standard input: `pass show lab | sbgate token add --stdin`
         #[arg(long)]
         stdin: bool,
     },

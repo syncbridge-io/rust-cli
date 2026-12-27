@@ -83,7 +83,7 @@ fn find_host<'a>(hosts: &'a [Value], said: &str) -> Result<&'a Value> {
     match named[..] {
         [host] => Ok(host),
         [] => Err(Failure::failed(format!(
-            "The token reaches no host \"{said}\" (sbctl hosts)"
+            "The token reaches no host \"{said}\" (sbgate hosts)"
         ))),
         _ => Err(Failure::usage(format!(
             "{} hosts are named \"{said}\". Give one of:{}",
@@ -98,7 +98,7 @@ fn only_host(hosts: &[Value]) -> Result<&Value> {
         [host] => Ok(host),
         [] => Err(Failure::failed("The token reaches no host")),
         _ => Err(Failure::usage(format!(
-            "Which host? The token reaches {}: --host <host> (sbctl hosts)",
+            "Which host? The token reaches {}: --host <host> (sbgate hosts)",
             hosts.len()
         ))),
     }

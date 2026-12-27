@@ -69,7 +69,7 @@ pub fn find(workers: &[Value], said: &str) -> Result<Value> {
     match named[..] {
         [w] => Ok(w.clone()),
         [] => Err(Failure::failed(format!(
-            "No worker \"{said}\" (sbctl workers lists them)"
+            "No worker \"{said}\" (sbgate workers lists them)"
         ))),
         _ => Err(Failure::usage(format!(
             "{} workers are named \"{said}\". Give one's id:{}",
@@ -536,7 +536,7 @@ fn configure(ctx: &Context, said: &str, file: &Path) -> Result<Exit> {
     let Some(revision) = revision else {
         return Err(Failure::usage(format!(
             "{} has no revision, so a change made meanwhile could be lost. Change what \
-             `sbctl workers profile {said}` prints: {{ \"revision\", \"profile\" }}",
+             `sbgate workers profile {said}` prints: {{ \"revision\", \"profile\" }}",
             file.display()
         )));
     };
@@ -554,7 +554,7 @@ fn configure(ctx: &Context, said: &str, file: &Path) -> Result<Exit> {
     let told = answer.map_err(|mut e| {
         if e.code.as_deref() == Some("PROFILE_CHANGED") {
             e.message = format!(
-                "{}. Nothing was changed: read it again with `sbctl workers profile {said}`",
+                "{}. Nothing was changed: read it again with `sbgate workers profile {said}`",
                 e.message.trim_end_matches('.')
             );
         }

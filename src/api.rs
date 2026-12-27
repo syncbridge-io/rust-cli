@@ -45,7 +45,7 @@ impl Api {
             .build();
         let agent = Agent::config_builder()
             .tls_config(tls)
-            .user_agent(concat!("sbctl/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("sbgate/", env!("CARGO_PKG_VERSION")))
             .http_status_as_error(false)
             /* The token goes where it was given for, nowhere else */
             .max_redirects(0)

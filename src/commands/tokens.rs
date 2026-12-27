@@ -43,7 +43,7 @@ fn add(ctx: &Context, name: Option<String>, url: Option<String>, stdin: bool) ->
     let free = |tokens: &Tokens, name: &str| {
         if name.trim().is_empty() {
             return Err(Failure::usage(
-                "What is it to be kept as? sbctl token add <name>",
+                "What is it to be kept as? sbgate token add <name>",
             ));
         }
         if tokens.config.tokens.contains_key(name) {
@@ -78,7 +78,7 @@ fn add(ctx: &Context, name: Option<String>, url: Option<String>, stdin: bool) ->
     }
     if tokens.config.current.as_deref() != Some(name.as_str()) {
         out.line(&format!(
-            "To use it from now on: sbctl token use \"{name}\""
+            "To use it from now on: sbgate token use \"{name}\""
         ));
     }
     Ok(())

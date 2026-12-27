@@ -909,11 +909,11 @@ fn lists_alerts_and_marks_one_seen() {
 /* ------------------------------- the API's own ---------------------------- */
 
 /// What the program sends, held to the API's reference: a JSON of its
-/// operations, told by SBCTL_API_REFERENCE. Left out where there is none
+/// operations, told by SBGATE_API_REFERENCE. Left out where there is none
 #[test]
 fn requests_are_the_api_s() {
-    let Ok(file) = std::env::var("SBCTL_API_REFERENCE") else {
-        eprintln!("SBCTL_API_REFERENCE is not set: not compared");
+    let Ok(file) = std::env::var("SBGATE_API_REFERENCE") else {
+        eprintln!("SBGATE_API_REFERENCE is not set: not compared");
         return;
     };
     let reference: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
