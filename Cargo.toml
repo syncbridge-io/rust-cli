@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "Manages SyncBridge hosts and their workers from a terminal"
 license = "MIT"
-repository = "https://github.com/syncbridge-io/sbgate"
+repository = "https://github.com/syncbridge-io/gate-cli"
 # Released as a program, not on crates.io
 publish = false
 
