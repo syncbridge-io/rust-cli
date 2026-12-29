@@ -12,6 +12,35 @@ hl7-router: restarted
 $ sbconsole log follow hl7-router --level warn --since 10m
 ```
 
+## Install
+
+One file, into a folder of your own, so that `sbconsole upgrade` may replace it later. On macOS and Linux:
+
+```sh
+os=$(uname -s | sed 's/Darwin/macos/;s/Linux/linux/') arch=$(uname -m | sed 's/arm64/aarch64/')
+curl -fL --create-dirs -o ~/.local/bin/sbconsole \
+  "https://github.com/syncbridge-io/rust-cli/releases/download/sbconsole-v0.1.0/sbconsole-$os-$arch"
+chmod +x ~/.local/bin/sbconsole && ~/.local/bin/sbconsole upgrade
+```
+
+If `sbconsole` is not found then, add `~/.local/bin` to your `PATH`. On Linux it needs glibc 2.30 or later:
+Debian 11, Ubuntu 20.04, RHEL 9.
+
+On Windows, in PowerShell; a terminal opened after it finds `sbconsole`:
+
+```powershell
+$arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+$dir = "$env:LOCALAPPDATA\Programs\sbconsole"
+New-Item -ItemType Directory -Force $dir | Out-Null
+Invoke-WebRequest -UseBasicParsing -OutFile "$dir\sbconsole.exe" `
+  "https://github.com/syncbridge-io/rust-cli/releases/download/sbconsole-v0.1.0/sbconsole-windows-$arch.exe"
+$path = [Environment]::GetEnvironmentVariable('Path', 'User')
+if ($path -notlike "*$dir*") { [Environment]::SetEnvironmentVariable('Path', "$path;$dir", 'User') }
+& "$dir\sbconsole.exe" upgrade
+```
+
+`upgrade` brings it to the newest version. To remove it, delete the file.
+
 ## Begin
 
 Make an access token in Console (**Account settings > Access tokens**), then:

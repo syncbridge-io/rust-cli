@@ -21,6 +21,35 @@ localhost:5001> dashboard follow lab-sender
 
 With no host told, it is the SyncBridge of this machine, and a user of its own signs in.
 
+## Install
+
+One file, into a folder of your own, so that `sbgate upgrade` may replace it later. On macOS and Linux:
+
+```sh
+os=$(uname -s | sed 's/Darwin/macos/;s/Linux/linux/') arch=$(uname -m | sed 's/arm64/aarch64/')
+curl -fL --create-dirs -o ~/.local/bin/sbgate \
+  "https://github.com/syncbridge-io/rust-cli/releases/download/sbgate-v0.1.0/sbgate-$os-$arch"
+chmod +x ~/.local/bin/sbgate && ~/.local/bin/sbgate upgrade
+```
+
+If `sbgate` is not found then, add `~/.local/bin` to your `PATH`. On Linux it needs glibc 2.30 or later:
+Debian 11, Ubuntu 20.04, RHEL 9.
+
+On Windows, in PowerShell; a terminal opened after it finds `sbgate`:
+
+```powershell
+$arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+$dir = "$env:LOCALAPPDATA\Programs\sbgate"
+New-Item -ItemType Directory -Force $dir | Out-Null
+Invoke-WebRequest -UseBasicParsing -OutFile "$dir\sbgate.exe" `
+  "https://github.com/syncbridge-io/rust-cli/releases/download/sbgate-v0.1.0/sbgate-windows-$arch.exe"
+$path = [Environment]::GetEnvironmentVariable('Path', 'User')
+if ($path -notlike "*$dir*") { [Environment]::SetEnvironmentVariable('Path', "$path;$dir", 'User') }
+& "$dir\sbgate.exe" upgrade
+```
+
+`upgrade` brings it to the newest version. To remove it, delete the file.
+
 ## A host of Console's
 
 ```console
