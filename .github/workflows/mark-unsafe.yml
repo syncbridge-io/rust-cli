@@ -1,0 +1,48 @@
+name: Mark unsafe
+# Versions already out turn out not to be safe: their users are told, with no new release
+on:
+  workflow_dispatch:
+    inputs:
+      program:
+        type: choice
+        options: [sbgate, sbconsole]
+        required: true
+      oldest-safe:
+        description: The versions before this one are not safe
+        type: string
+        required: true
+      reason:
+        description: Why, in a short line that users read
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: updates
+
+jobs:
+  mark:
+    name: mark
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PROGRAM: ${{ inputs.program }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --locked -p sbrelease
+      - run: gh release download updates --pattern "$PROGRAM.json" --output before.json
+      - name: Sign
+        env:
+          SB_RELEASE_KEY: ${{ secrets.SB_RELEASE_KEY }}
+          OLDEST_SAFE: ${{ inputs.oldest-safe }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          target/debug/sbrelease mark "$PROGRAM" --before before.json \
+            --oldest-safe "$OLDEST_SAFE" --reason "$REASON" --to "$PROGRAM.json"
+      - run: gh release upload updates "$PROGRAM.json" --clobber

@@ -1,0 +1,161 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      program:
+        description: What is released, in the version of its Cargo.toml
+        type: choice
+        options: [sbgate, sbconsole]
+        required: true
+      oldest-safe:
+        description: "Urgent only: the versions before this one are not safe"
+        type: string
+      reason:
+        description: "Urgent only: why, in a short line that users read"
+        type: string
+
+permissions: {}
+
+# One at a time: each reads what the one before it told
+concurrency:
+  group: updates
+
+env:
+  PROGRAM: ${{ inputs.program }}
+
+jobs:
+  check:
+    name: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      # No program would take an update without one
+      - name: Check that there is a public key
+        run: grep -qE '^[A-Za-z0-9+/]{43}=$' crates/common/src/release-keys.txt
+      - name: Read the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -er --arg p "$PROGRAM" '.packages[] | select(.name == $p) | .version')
+          released=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+          if grep -qxF "$PROGRAM-v$version" <<< "$released"; then
+            echo "::error::$PROGRAM $version is released already: raise its version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: cargo test --locked
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    # An old glibc: it runs on the systems that have a newer one
+    container: ${{ matrix.container }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            container: rust:1-bullseye
+            target: x86_64-unknown-linux-gnu
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            container: rust:1-bullseye
+            target: aarch64-unknown-linux-gnu
+          - platform: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - platform: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: windows-aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add "$TARGET"
+      # The C library within it: nothing else is to be installed on Windows
+      - if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      - run: cargo build --locked --release -p "$PROGRAM" --target "$TARGET"
+      - name: Name it by its platform
+        run: |
+          end=""
+          case "$PLATFORM" in windows-*) end=".exe" ;; esac
+          mkdir out
+          cp "target/$TARGET/release/$PROGRAM$end" "out/$PROGRAM-$PLATFORM$end"
+          "out/$PROGRAM-$PLATFORM$end" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.platform }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    # Holds the key, and asks a person first
+    environment: release
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      # With no key at hand: what is built with runs code of others
+      - run: cargo build --locked -p sbrelease
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Read what is told now
+        run: |
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq '.[] | select(.tag_name == "updates") | .assets[].name')
+          if grep -qxF "$PROGRAM.json" <<< "$assets"; then
+            gh release download updates --pattern "$PROGRAM.json" --output before.json
+          fi
+      - name: Sign
+        env:
+          SB_RELEASE_KEY: ${{ secrets.SB_RELEASE_KEY }}
+          OLDEST_SAFE: ${{ inputs.oldest-safe }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          before=(--first)
+          if [ -f before.json ]; then before=(--before before.json); fi
+          target/debug/sbrelease new "$PROGRAM" "$VERSION" --files files "${before[@]}" \
+            --oldest-safe "$OLDEST_SAFE" --reason "$REASON" --to "$PROGRAM.json"
+      # The programs are there before anyone is told of them
+      - name: Publish the programs
+        run: |
+          gh release create "$PROGRAM-v$VERSION" files/* --target "$GITHUB_SHA" \
+            --title "$PROGRAM $VERSION" --generate-notes --latest=false
+      - name: Tell of them
+        run: |
+          gh release view updates > /dev/null 2>&1 \
+            || gh release create updates --target "$GITHUB_SHA" --latest=false --title "Updates" \
+              --notes "Read by sbgate and sbconsole to know of a newer version. Nothing to download here."
+          gh release upload updates "$PROGRAM.json" --clobber
