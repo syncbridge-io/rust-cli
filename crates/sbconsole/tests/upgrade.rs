@@ -81,7 +81,19 @@ impl Releases {
         };
         let bin = releases.bin();
         std::fs::create_dir(bin.parent().unwrap()).unwrap();
-        std::fs::copy(env!("CARGO_BIN_EXE_sbconsole"), bin).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_sbconsole"), &bin).unwrap();
+        /* Linux runs no file that is open to be written, and what another test
+        started meanwhile holds it for a moment */
+        let busy = std::io::ErrorKind::ExecutableFileBusy;
+        let until = Instant::now() + Duration::from_secs(10);
+        while Command::new(&bin)
+            .arg("--version")
+            .output()
+            .is_err_and(|e| e.kind() == busy)
+        {
+            assert!(Instant::now() < until, "The copy stays busy");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         releases
     }
 
