@@ -46,3 +46,6 @@ graphify-out
 !.vscode/tasks.json
 !.vscode/launch.json
 !.vscode/extensions.json
+
+# The key releases are signed with
+*.key
