@@ -9,6 +9,9 @@ Two programs that manage [SyncBridge](https://syncbridge.io) from a terminal, in
 
 What they do alike is in one library, [`crates/common`](crates/common), and is typed alike.
 
+Each one's page tells how to install it. The programs are on the
+[releases page](https://github.com/syncbridge-io/rust-cli/releases).
+
 ## Build
 
 Rust 1.89 or later, and a C compiler.
