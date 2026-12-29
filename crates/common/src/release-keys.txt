@@ -1,0 +1,6 @@
+# The public keys a release's file is taken by, one a line, in base64.
+# `cargo run -p sbrelease -- key <file>` makes one. With none here nothing is updated.
+# The one releases are signed with
+8rCdZ6I8ZQFuJbmLr/FJ/JpYBrGIvfmze2zf2vadEfU=
+# The spare, for when the first is lost
+nHzPv6faW0RvyPZWkXl0k4/XaTyqQtN6O63V6TH5XA8=

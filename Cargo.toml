@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/syncbridge-io/rust-cli"
+# Released as programs, not on crates.io
+publish = false
+
+[workspace.dependencies]
+sbcommon = { path = "crates/common" }
+aws-lc-rs = { version = "1", default-features = false }
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive", "wrap_help"] }
+jiff = { version = "1.1", features = ["serde"] }
+rpassword = "8"
+serde = { version = "1", features = ["derive"] }
+# A configuration goes back as it came: its order, and its numbers' digits
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+# The certificates of the system: a site may have its own
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip", "win-system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+crossterm = "0.29"
+unicode-width = "0.2"
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
