@@ -153,9 +153,10 @@ jobs:
         run: |
           gh release create "$PROGRAM-v$VERSION" files/* --target "$GITHUB_SHA" \
             --title "$PROGRAM $VERSION" --generate-notes --latest=false
+      # A prerelease is never shown as the latest
       - name: Tell of them
         run: |
           gh release view updates > /dev/null 2>&1 \
-            || gh release create updates --target "$GITHUB_SHA" --latest=false --title "Updates" \
+            || gh release create updates --target "$GITHUB_SHA" --prerelease --title "Updates" \
               --notes "Read by sbgate and sbconsole to know of a newer version. Nothing to download here."
           gh release upload updates "$PROGRAM.json" --clobber
