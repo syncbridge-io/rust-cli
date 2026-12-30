@@ -19,6 +19,7 @@ use sbcommon::update::{hex, platform};
 use tempfile::TempDir;
 
 const TOLD: &str = "/updates/sbconsole.json";
+const THIS: &str = env!("CARGO_PKG_VERSION");
 
 struct Releases {
     server: Arc<tiny_http::Server>,
@@ -198,7 +199,7 @@ fn puts_the_newest_in_its_place() {
     releases.gives("0.2.0", &program("sbconsole 0.2.0"));
     let ran = releases.run(&["upgrade"]).code(0);
     assert!(
-        ran.out.contains("sbconsole 0.1.0 is now 0.2.0"),
+        ran.out.contains(&format!("sbconsole {THIS} is now 0.2.0")),
         "{}",
         ran.out
     );
@@ -211,10 +212,10 @@ fn puts_the_newest_in_its_place() {
 #[test]
 fn changes_nothing_when_it_is_the_newest() {
     let releases = Releases::new();
-    for latest in ["0.1.0", "0.0.9"] {
+    for latest in [THIS, "0.0.9"] {
         releases.gives(latest, b"not to be read");
         let ran = releases.run(&["upgrade"]).code(0);
-        assert!(ran.out.contains("sbconsole 0.1.0 is the newest"));
+        assert!(ran.out.contains(&format!("sbconsole {THIS} is the newest")));
     }
     assert_eq!(releases.asked.lock().unwrap().len(), 4);
 }
@@ -226,7 +227,8 @@ fn takes_no_other_file() {
     let refused = |why: &str| {
         let ran = releases.run(&["upgrade"]).code(1);
         assert!(ran.err.contains(why), "{}", ran.err);
-        assert_eq!(releases.run(&["--version"]).out.trim(), "sbconsole 0.1.0");
+        let version = releases.run(&["--version"]).out;
+        assert_eq!(version.trim(), format!("sbconsole {THIS}"));
         assert!(releases.left().is_empty(), "{:?}", releases.left());
     };
     let at = format!("/sbconsole-v0.2.0/sbconsole-{}", platform());
@@ -290,8 +292,8 @@ fn tells_of_a_newer_one_once_a_day() {
     releases.tells(&release("0.2.0"));
     releases.heard();
     let ran = releases.run(&["token", "list"]);
-    let line = "sbconsole 0.2.0 is out, this is 0.1.0. To update: sbconsole upgrade";
-    assert!(ran.err.contains(line), "{}", ran.err);
+    let line = format!("sbconsole 0.2.0 is out, this is {THIS}. To update: sbconsole upgrade");
+    assert!(ran.err.contains(&line), "{}", ran.err);
     let ran = releases.run(&["token", "list"]);
     assert!(!ran.err.contains("is out"), "{}", ran.err);
     /* And it is asked once an hour */
@@ -305,17 +307,55 @@ fn warns_each_time_of_one_that_is_not_safe() {
     releases.heard();
     for _ in 0..2 {
         let ran = releases.run(&["token", "list"]);
-        let line = "Update now, `sbconsole upgrade`: this one is not safe. tokens were shown";
+        let line = "Not safe, update: `sbconsole upgrade`. tokens were shown";
         assert!(ran.err.contains(line), "{}", ran.err);
     }
     /* What was told before it does not take it back */
-    let mut old = release("0.1.0");
+    let mut old = release("0.0.9");
     old.made = "2026-12-01T10:00:00Z".parse().unwrap();
     releases.tells(&old);
     releases.run(&["upgrade", "--look"]).code(0);
     assert_eq!(releases.asked(), 2);
     let ran = releases.run(&["token", "list"]);
-    assert!(ran.err.contains("not safe"), "{}", ran.err);
+    assert!(ran.err.contains("Not safe"), "{}", ran.err);
+}
+
+#[test]
+fn leaves_apts_to_apt() {
+    let apt = "sudo apt update && sudo apt install --only-upgrade sbconsole";
+    let releases = Releases::new();
+    let told = releases.gives("0.2.0", &program("sbconsole 0.2.0"));
+    let run = |args: &[&str]| -> Ran {
+        let mut c = releases.command(args);
+        let ran = c.env("SB_TEST_APT", releases.dir.path()).output();
+        ran.unwrap().into()
+    };
+    releases.heard();
+    let info = releases.dir.path().join("info");
+    std::fs::create_dir(&info).unwrap();
+    std::fs::write(info.join("sbconsole.list"), "/usr/bin/sbconsole\n").unwrap();
+    let ran = run(&["upgrade"]).code(1);
+    assert!(ran.err.contains(&format!("`{apt}`")), "{}", ran.err);
+    let version = releases.run(&["--version"]).out;
+    assert_eq!(version.trim(), format!("sbconsole {THIS}"));
+    assert!(releases.left().is_empty(), "{:?}", releases.left());
+    /* The first run told of it already */
+    let _ = std::fs::remove_file(releases.dir.path().join("kept").join("update-told.json"));
+    let ran = run(&["token", "list"]);
+    assert!(
+        ran.err.contains(&format!("To update: {apt}")),
+        "{}",
+        ran.err
+    );
+    releases.tells(&unsafe_before(told, "0.2.0"));
+    run(&["upgrade", "--look"]).code(0);
+    let ran = run(&["token", "list"]);
+    let line = format!("Not safe, update: `{apt}`. tokens were shown");
+    assert!(ran.err.contains(&line), "{}", ran.err);
+    /* The same file, where apt has no such package: its user's own */
+    std::fs::remove_file(info.join("sbconsole.list")).unwrap();
+    let ran = run(&["upgrade"]).code(0);
+    assert!(ran.out.contains("is now 0.2.0"), "{}", ran.out);
 }
 
 #[test]
@@ -325,7 +365,7 @@ fn asks_nothing_where_no_person_is() {
     releases.heard();
     let quiet = |command: &mut Command| {
         let ran: Ran = command.output().unwrap().into();
-        assert!(!ran.err.contains("not safe"), "{}", ran.err);
+        assert!(!ran.err.contains("Not safe"), "{}", ran.err);
     };
     /* It would be due again */
     std::fs::write(

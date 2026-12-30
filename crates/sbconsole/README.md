@@ -176,7 +176,8 @@ What it downloads is signed, and is not taken without the signature.
 - GitHub is told no more than the program and its version. Nothing is asked with `--json`, in a CI job, or
   where no terminal is. `SBCONSOLE_UPDATE_CHECK=off` turns it off.
 - Where your user may not write to the program's folder, run it as one who may: `sudo sbconsole upgrade`.
-- One that Homebrew or winget installed is updated by them.
+- One that apt, Homebrew or winget installed is updated by them: `upgrade` changes nothing there, and names
+  apt's command.
 
 ## License
 

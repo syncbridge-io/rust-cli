@@ -131,13 +131,9 @@ impl Updates {
     }
 
     pub fn warning(&self, why: &str) -> Row {
-        let program = self.program;
-        /* What is to be done first: a narrow terminal cuts the end */
-        Row::of(
-            format!("Update now, `{program} upgrade`: this one is not safe"),
-            Look::Error,
-        )
-        .and(
+        let how = how_to(self.program);
+        /* Short, as a narrow terminal cuts the end: apt's is long */
+        Row::of(format!("Not safe, update: `{how}`"), Look::Error).and(
             if why.is_empty() {
                 String::new()
             } else {
@@ -165,9 +161,9 @@ impl Updates {
         if let Ok(keep) = Keep::open(self.program) {
             let _ = keep.write(TOLD, &*here);
         }
-        let (program, this) = (self.program, self.version);
+        let (program, this, how) = (self.program, self.version, how_to(self.program));
         out.note(&format!(
-            "{program} {version} is out, this is {this}. To update: {program} upgrade"
+            "{program} {version} is out, this is {this}. To update: {how}"
         ));
     }
 
@@ -231,6 +227,12 @@ impl Updates {
             ))
         })?;
         let own = own_file()?;
+        if is_apts(&own, program) {
+            return Err(Failure::failed(format!(
+                "{program} was installed with apt, which updates it too: `{}`. Nothing was changed",
+                how_to(program)
+            )));
+        }
         if let Some(by) = managed_by(&own) {
             return Err(Failure::failed(format!(
                 "{program} was installed with {by}, which updates it too. Nothing was changed"
@@ -355,6 +357,31 @@ fn own_file() -> Result<PathBuf> {
     std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .map_err(|e| Failure::failed(format!("Where this program is is not known: {e}")))
+}
+
+/// The command that brings the newest of this one
+pub fn how_to(program: &str) -> String {
+    if own_file().is_ok_and(|own| is_apts(&own, program)) {
+        format!("sudo apt update && sudo apt install --only-upgrade {program}")
+    } else {
+        format!("{program} upgrade")
+    }
+}
+
+/// Whether it is the Debian package's file: a copy elsewhere is its user's
+fn is_apts(own: &Path, program: &str) -> bool {
+    let (bin, lists) = packages();
+    let file = bin.join(format!("{program}{}", std::env::consts::EXE_SUFFIX));
+    file.canonicalize().is_ok_and(|f| f == own) && lists.join(format!("{program}.list")).is_file()
+}
+
+/// Where a package's programs are, and what dpkg keeps of each package
+fn packages() -> (PathBuf, PathBuf) {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = variable("SB_TEST_APT").map(PathBuf::from) {
+        return (dir.join("bin"), dir.join("info"));
+    }
+    ("/usr/bin".into(), "/var/lib/dpkg/info".into())
 }
 
 fn managed_by(own: &Path) -> Option<&'static str> {

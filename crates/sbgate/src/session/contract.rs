@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use sbcommon::api::Api;
 use sbcommon::error::{Exit, Failure, Result};
+use sbcommon::update::how_to;
 
 /// The contracts this sbgate knows. What changes in a later one is asked by
 /// the engine's own number, the older way kept beside it
@@ -40,9 +41,10 @@ fn fits(told: &Value, oldest: u64, newest: u64, name: &str) -> Result<()> {
     let keeps = told["contractOldest"].as_u64().unwrap_or(1);
     if keeps > newest {
         return Err(Failure::failed(format!(
-            "This sbgate ({}) is too old for the engine on {name}: `sbgate upgrade` installs a newer one. \
+            "This sbgate ({}) is too old for the engine on {name}: `{}` installs a newer one. \
              It knows contract {newest}, the engine keeps none before {keeps}",
-            env!("CARGO_PKG_VERSION")
+            env!("CARGO_PKG_VERSION"),
+            how_to("sbgate")
         )));
     }
     if has < oldest {
