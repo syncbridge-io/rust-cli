@@ -1,6 +1,6 @@
 [package]
 name = "sbconsole"
-version = "0.1.0"
+version = "0.1.1"
 description = "Manages SyncBridge hosts and their workers through Console, from a terminal"
 edition.workspace = true
 rust-version.workspace = true

@@ -39,6 +39,8 @@ programs already out are told of it: `<program>.json` in the release `updates`.
 - **An urgent one**: fill in `oldest-safe`, the first version that is safe, and `reason`. All who have one
   before it are warned until they update. Left empty, what was told before stays.
 - **Versions already out that are not safe**, with no new release: the workflow **Mark unsafe**.
+- **The apt packages** are made in the syncbridge repository, from the files released here: run its workflow
+  **Apt tools** after a release, as those who installed with apt are told of the version meanwhile.
 
 What it takes, once:
 
@@ -54,6 +56,8 @@ What it takes, once:
    The public key it shows goes to `crates/common/src/release-keys.txt`. Keep `release.key` where it is not
    lost, and out of the repository. A second key made ahead, its public part in the same file, is there for
    when the first is lost: with no key they know, the programs out there cannot be updated.
+   A new public key also goes to `support/apt-tools/make-debs.mjs` of the syncbridge repository, which checks
+   the released files by it.
 
 A build of your own, and one with no key in that file, does not look for updates.
 
