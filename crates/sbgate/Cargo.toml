@@ -1,6 +1,6 @@
 [package]
 name = "sbgate"
-version = "0.1.0"
+version = "0.1.1"
 description = "Manages a SyncBridge, live, from a terminal: this machine's, or a host of Console's"
 edition.workspace = true
 rust-version.workspace = true
