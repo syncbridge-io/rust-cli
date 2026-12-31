@@ -23,7 +23,26 @@ With no host told, it is the SyncBridge of this machine, and a user of its own s
 
 ## Install
 
-One file, into a folder of your own, so that `sbgate upgrade` may replace it later. On macOS and Linux:
+On Debian and Ubuntu, with apt, which also updates it:
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://apt.syncbridge.io/gpg.key -o /etc/apt/keyrings/syncbridge.asc
+echo "ca852f7a2aa7d25543d04fea5389a0c97d3ac85b1a0a6252cbedb0a470d78b2f  /etc/apt/keyrings/syncbridge.asc" | sha256sum -c
+sudo tee /etc/apt/sources.list.d/syncbridge.sources <<'EOF'
+Types: deb
+URIs: https://apt.syncbridge.io
+Suites: stable
+Components: main
+Signed-By: /etc/apt/keyrings/syncbridge.asc
+EOF
+sudo apt update && sudo apt install sbgate
+```
+
+The third line has to say `OK`: the key is the one the packages are signed with. `sudo apt remove sbgate` removes
+the program.
+
+Elsewhere it is one file, into a folder of your own, so that `sbgate upgrade` may replace it later. On macOS and Linux:
 
 ```sh
 os=$(uname -s | sed 's/Darwin/macos/;s/Linux/linux/') arch=$(uname -m | sed 's/arm64/aarch64/')
