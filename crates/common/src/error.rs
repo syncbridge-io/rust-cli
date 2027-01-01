@@ -26,6 +26,8 @@ pub struct Failure {
     /// The API's own code
     pub code: Option<String>,
     pub status: Option<u16>,
+    /// What the API told with it, for who acts on the code
+    pub details: Option<Box<Value>>,
 }
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -37,6 +39,7 @@ impl Failure {
             message: message.into(),
             code: None,
             status: None,
+            details: None,
         }
     }
 

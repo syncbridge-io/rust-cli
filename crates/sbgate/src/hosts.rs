@@ -8,26 +8,32 @@ use crate::signin::{self, SignedIn};
 use sbcommon::api::{Api, Does, encode, list_of};
 use sbcommon::error::{Exit, Failure, Result};
 use sbcommon::hosts::{Named, find};
+use sbcommon::ids;
+use sbcommon::narrow::{HostsLike, tags_of, with_column};
 use sbcommon::output::{Out, text};
 
 const MINE: &str = "/console/me/hosts";
 
-pub fn list(out: &Out) -> Result<Exit> {
+pub fn list(out: &Out, like: &HostsLike) -> Result<Exit> {
     let hosts = given(signin::console(out)?.as_ref())?;
+    let some = !hosts.is_empty();
+    let hosts = like.of(out, hosts, |h| named(h).full());
     if out.json {
         out.json(&Value::Array(hosts));
         return Ok(Exit::Done);
     }
     if hosts.is_empty() {
-        out.line("No hosts");
+        if !some {
+            out.line("No hosts");
+        }
         return Ok(Exit::Done);
     }
-    let rows: Vec<Vec<String>> = hosts
+    let mut rows: Vec<Vec<String>> = hosts
         .iter()
         .map(|h| {
             let named = named(h);
             vec![
-                named.short_id().to_owned(),
+                ids::short(&named.id).to_owned(),
                 named.full(),
                 text(h, "state"),
                 text(h, "version"),
@@ -39,7 +45,10 @@ pub fn list(out: &Out) -> Result<Exit> {
             ]
         })
         .collect();
-    out.table(&["ID", "HOST", "STATE", "VERSION", "LAST SEEN"], &rows);
+    let mut head = vec!["ID", "HOST", "STATE", "VERSION", "LAST SEEN"];
+    let tags = hosts.iter().map(tags_of).collect();
+    with_column(&mut head, &mut rows, 2, "TAGS", tags);
+    out.table(&head, &rows);
     Ok(Exit::Done)
 }
 

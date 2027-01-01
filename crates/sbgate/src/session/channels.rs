@@ -4,13 +4,15 @@ use serde_json::{Value, json};
 use ureq::http::Method;
 
 use super::Session;
-use super::prompt::{ChannelDo, ChannelSet, LogClear, Other};
+use super::prompt::{ChannelDo, ChannelHow, Other, SystemChannelDo};
 use sbcommon::api::{Api, Does, encode};
 use sbcommon::error::{Exit, Failure, Result};
 use sbcommon::look::{Look, Row};
 use sbcommon::output::{Out, size, text};
 use sbcommon::time::{seconds, span};
 
+/// Of SyncBridge's own log
+const OWN: &str = "/logs/channels";
 const CONSOLE: &str = "console";
 /// The word that takes back what was set
 const DEFAULT: &str = "default";
@@ -36,14 +38,8 @@ fn each(told: &Value) -> impl Iterator<Item = &Value> {
 impl Session {
     pub fn channel(&self, action: ChannelDo) -> Result<Exit> {
         match action {
-            ChannelDo::List { worker, .. } => {
-                let path = match worker {
-                    Some(worker) => path_of(&text(&self.find(&worker)?, "id")),
-                    None => "/logs/channels".into(),
-                };
-                let told = self.api.get(&path)?["payload"].take();
-                self.channels(&told);
-                Ok(Exit::Done)
+            ChannelDo::List { worker } => {
+                self.list_channels(&path_of(&text(&self.find(&worker)?, "id")))
             }
             ChannelDo::On {
                 worker,
@@ -63,12 +59,37 @@ impl Session {
             ChannelDo::Off { worker, channel } => {
                 self.change_channel(Some(&worker), &channel, &json!({ "enabled": false }))
             }
-            ChannelDo::Set(set) => self.change_channel(
-                set.worker.as_deref(),
-                set.channel.as_deref().unwrap_or(CONSOLE),
-                &changed(&set)?,
-            ),
+            ChannelDo::Set(set) => {
+                let change = changed(&set.how, &set.events, &set.max_size)?;
+                if is_none(&change) {
+                    return Err(Failure::usage(
+                        "What of it? --level, --keep, --events, --error-stack or --max-size",
+                    ));
+                }
+                self.change_channel(Some(&set.worker), &set.channel, &change)
+            }
         }
+    }
+
+    pub fn own_channel(&self, action: SystemChannelDo) -> Result<Exit> {
+        match action {
+            SystemChannelDo::List => self.list_channels(OWN),
+            SystemChannelDo::Set(how) => {
+                let change = changed(&how, &None, &None)?;
+                if is_none(&change) {
+                    return Err(Failure::usage(
+                        "What of it? --level, --keep or --error-stack",
+                    ));
+                }
+                self.change_channel(None, CONSOLE, &change)
+            }
+        }
+    }
+
+    fn list_channels(&self, path: &str) -> Result<Exit> {
+        let told = self.api.get(path)?["payload"].take();
+        self.channels(&told);
+        Ok(Exit::Done)
     }
 
     fn channels(&self, told: &Value) {
@@ -119,7 +140,7 @@ impl Session {
         let query = [("channel", channel.to_owned())];
         let path = match worker {
             Some(worker) => path_of(&text(&self.find(worker)?, "id")),
-            None => "/logs/channels".into(),
+            None => OWN.into(),
         };
         let told = self
             .api
@@ -150,18 +171,16 @@ impl Session {
         Ok(Exit::Done)
     }
 
-    pub fn clear_log(&self, args: &LogClear) -> Result<Exit> {
-        if args.all {
-            return self.clear_all_logs();
-        }
-        let channel = args.channel.as_deref().unwrap_or(CONSOLE);
-        let (whose, path) = match &args.worker {
+    /// Of a worker, or of SyncBridge's own log
+    pub fn clear_log(&self, worker: Option<&str>, channel: Option<&str>) -> Result<Exit> {
+        let channel = channel.unwrap_or(CONSOLE);
+        let (whose, path) = match worker {
             Some(worker) => {
                 let w = self.find(worker)?;
                 let name = sbcommon::workers::name_of(&w);
                 (format!("{name}'s log"), path_of(&text(&w, "id")))
             }
-            None => ("SyncBridge's own log".into(), "/logs/channels".into()),
+            None => ("SyncBridge's own log".into(), OWN.into()),
         };
         if !self.confirm(&format!(
             "Remove every record of {whose}, channel {channel}, on {}?",
@@ -184,7 +203,7 @@ impl Session {
 }
 
 impl Session {
-    fn clear_all_logs(&self) -> Result<Exit> {
+    pub fn clear_all_logs(&self) -> Result<Exit> {
         if !self.confirm(&format!(
             "Remove every log record on {}: SyncBridge's own, and each worker's in all its \
              channels?",
@@ -219,7 +238,7 @@ fn turn_of(out: &Out, c: &Value) -> String {
 }
 
 /// What is told of it alone
-fn changed(set: &ChannelSet) -> Result<Value> {
+fn changed(how: &ChannelHow, events: &Option<String>, max: &Option<String>) -> Result<Value> {
     let mut change = json!({});
     let mut put = |key: &str, said: &Option<String>, value: &dyn Fn(&str) -> Result<Value>| {
         if let Some(said) = said {
@@ -231,30 +250,29 @@ fn changed(set: &ChannelSet) -> Result<Value> {
         }
         Ok::<(), Failure>(())
     };
-    put("level", &set.level, &|s| Ok(json!(s)))?;
-    put("retentionDays", &set.keep, &|s| {
+    put("level", &how.level, &|s| Ok(json!(s)))?;
+    put("retentionDays", &how.keep, &|s| {
         let days = s.parse::<u32>().ok().filter(|d| *d > 0);
         days.map(Value::from)
             .ok_or_else(|| Failure::usage("--keep: a number of days, or default"))
     })?;
-    put("events", &set.events, &|s| {
+    put("events", events, &|s| {
         Ok(s.split(',')
             .map(str::trim)
             .filter(|e| !e.is_empty())
             .collect())
     })?;
-    put("errorStack", &set.error_stack, &|s| Ok(json!(s == "on")))?;
-    put("maxSize", &set.max_size, &|s| {
+    put("errorStack", &how.error_stack, &|s| Ok(json!(s == "on")))?;
+    put("maxSize", max, &|s| {
         bytes(s)
             .map(Value::from)
             .ok_or_else(|| Failure::usage("--max-size: 512m, 2g, bytes, or default"))
     })?;
-    if change.as_object().is_some_and(serde_json::Map::is_empty) {
-        return Err(Failure::usage(
-            "What of it? --level, --keep, --events, --error-stack or --max-size",
-        ));
-    }
     Ok(change)
+}
+
+fn is_none(change: &Value) -> bool {
+    change.as_object().is_some_and(serde_json::Map::is_empty)
 }
 
 /// `2g`, `512MB`, `1.5 GB`

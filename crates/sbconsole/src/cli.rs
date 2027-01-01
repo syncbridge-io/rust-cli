@@ -3,23 +3,24 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use sbcommon::args::{
-    Answer, InstallArgs, LogPick, ProfileAction, RemoveArgs, SecretAction, SettingAction,
-    SystemAction, VariableAction, VersionAction, Which,
+    Answer, InstallArgs, LogPick, LogSpan, One, ProfileAction, RemoveArgs, SecretAction,
+    SettingAction, SystemAction, VariableAction, VersionAction, Which,
 };
+use sbcommon::narrow::{HostsLike, PackagesLike, WorkersLike};
 
 const AFTER: &str = "\
-<worker> is a worker's id, or its name when no other worker has it.
-<host> is a host's id or name; workspace/name or owner/workspace/name when
-more than one has the name. SYNCBRIDGE_HOST tells it too. It may be left out
-when the token reaches one host alone.
-<workspace> and <organization> are an id or a name; owner/name of a workspace.
+Hosts, workspaces and workers can be given by name or ID. For an ID, the first 3 characters are
+enough. If more than one host has the same name, use workspace/name or owner/workspace/name.
 
-Exit codes: 0 done, 1 refused or failed, 2 wrong use, 3 Console or the host
-not reached, 4 no token or one not taken, 5 the token has not the permission,
-6 not known whether the change was made.";
+--host can be left out if the token has access to only one host, or if SYNCBRIDGE_HOST is set.
 
-/// Manages SyncBridge hosts and their workers from a terminal, with an
-/// access token made in Console
+Exit codes: 0 done, 1 refused or failed, 2 wrong usage, 3 Console or the host could not be reached,
+4 no token or an invalid one, 5 no permission, 6 unknown whether the change was made.";
+
+/// Manage SyncBridge hosts and their workers through Console
+///
+/// Needs an access token. Create one in Console under Account settings > Access tokens, then save
+/// it with `sbconsole token add`.
 #[derive(Parser)]
 #[command(version, styles = sbcommon::look::HELP, after_help = AFTER, max_term_width = 100, arg_required_else_help = true, disable_help_subcommand = true)]
 pub struct Cli {
@@ -32,12 +33,11 @@ pub struct Cli {
 
 #[derive(Args)]
 pub struct Global {
-    /// The host the command is for: its name, workspace/name, or the beginning
-    /// of its id
+    /// Host to work on: its name, workspace/name or ID
     #[arg(long, global = true, value_name = "HOST")]
     pub host: Option<String>,
 
-    /// The kept token to use, by its name
+    /// Name of the saved token to use
     #[arg(long = "as", global = true, value_name = "NAME")]
     pub token: Option<String>,
 
@@ -48,115 +48,109 @@ pub struct Global {
 /// What a command is about; what is done to it comes after
 #[derive(Subcommand)]
 pub enum Command {
-    /// The host's workers
+    /// List and create workers, or act on several at once
+    #[command(arg_required_else_help = true)]
+    Workers {
+        #[command(subcommand)]
+        action: WorkersAction,
+    },
+    /// Manage a single worker
     #[command(arg_required_else_help = true)]
     Worker {
         #[command(subcommand)]
         action: WorkerAction,
     },
-    /// A worker's configuration
-    #[command(arg_required_else_help = true)]
-    Profile {
-        #[command(subcommand)]
-        action: ProfileAction,
-    },
-    /// A worker's log records
-    #[command(arg_required_else_help = true)]
-    Log {
-        #[command(subcommand)]
-        action: LogAction,
-    },
-    /// The packages on the host
+    /// Install and remove packages on a host
     #[command(arg_required_else_help = true)]
     Package {
         #[command(subcommand)]
         action: PackageAction,
     },
-    /// The variables the host's workers name: ${{ vars.NAME }}
+    /// Manage variables for worker configurations
+    ///
+    /// A configuration uses a variable as ${{ vars.NAME }}. Workers take a new value when they are
+    /// restarted.
     #[command(arg_required_else_help = true)]
     Variable {
-        /// Those of a workspace, for all its hosts, and no host's own
+        /// Workspace whose shared variables to work on
         #[arg(long, global = true, value_name = "WORKSPACE")]
         workspace: Option<String>,
         #[command(subcommand)]
         action: VariableAction,
     },
-    /// The secrets the host's workers name: ${{ secrets.NAME }}
+    /// Manage secrets for worker configurations
+    ///
+    /// A configuration uses a secret as ${{ secrets.NAME }}. Workers take a new value when they are
+    /// restarted. A secret is encrypted before it is sent, so Console never sees its value.
     #[command(arg_required_else_help = true)]
     Secret {
-        /// Those of a workspace, for all its hosts, and no host's own
+        /// Workspace whose shared secrets to work on
         #[arg(long, global = true, value_name = "WORKSPACE")]
         workspace: Option<String>,
         #[command(subcommand)]
         action: SecretAction,
     },
-    /// SyncBridge's settings on the host
+    /// View and change the SyncBridge settings of a host
     #[command(arg_required_else_help = true)]
     Setting {
         #[command(subcommand)]
         action: SettingAction,
     },
-    /// SyncBridge's own versions on the host
-    #[command(arg_required_else_help = true)]
-    Version {
-        #[command(subcommand)]
-        action: VersionCommand,
-    },
-    /// SyncBridge on the host, or its machine: restarts, updates by apt
+    /// Restart or update SyncBridge on a host
     #[command(arg_required_else_help = true)]
     System {
         #[command(subcommand)]
         action: SystemCommand,
     },
-    /// The host's alerts
+    /// View a host's alerts
     #[command(arg_required_else_help = true)]
     Alert {
         #[command(subcommand)]
         action: AlertAction,
     },
-    /// The hosts the token reaches
+    /// Manage hosts
     #[command(arg_required_else_help = true)]
     Host {
         #[command(subcommand)]
         action: HostAction,
     },
-    /// A time in which no alerts are opened for the host
+    /// Pause the alerts of a host during planned work
     #[command(arg_required_else_help = true)]
     Maintenance {
         #[command(subcommand)]
         action: MaintenanceAction,
     },
-    /// The workspaces the token reaches, and their settings
+    /// Manage workspaces and their settings
     #[command(arg_required_else_help = true)]
     Workspace {
         #[command(subcommand)]
         action: WorkspaceAction,
     },
-    /// The private and paid packages a workspace may install
+    /// Manage access to private and paid packages
     #[command(arg_required_else_help = true)]
     Access {
         #[command(subcommand)]
         action: AccessAction,
     },
-    /// The organizations the token reaches
+    /// View organizations and edit their pages
     #[command(arg_required_else_help = true)]
     Organization {
         #[command(subcommand)]
         action: OrganizationAction,
     },
-    /// What was done, by whom: on a host, in a workspace or an organization
+    /// View the activity log
     #[command(arg_required_else_help = true)]
     Activity {
         #[command(subcommand)]
         action: ActivityAction,
     },
-    /// The access tokens kept on this machine
+    /// Manage the access tokens saved on this computer
     #[command(arg_required_else_help = true)]
     Token {
         #[command(subcommand)]
         action: TokenAction,
     },
-    /// Installs the newest sbconsole in this one's place
+    /// Update sbconsole to the newest version
     Upgrade {
         /// Asks alone what the newest is, and keeps it: sbconsole starts it itself
         #[arg(long, hide = true)]
@@ -166,99 +160,126 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum TokenAction {
-    /// Keeps a token: asks for it, hidden, and checks it
+    /// Save an access token
+    ///
+    /// Asks for the token and does not show it as you type. The token is checked before it is
+    /// saved.
     Add {
-        /// What it is kept as (default: its name in Console)
+        /// Name to save it under (default: the token's name in Console)
         name: Option<String>,
-        /// The API's address, if not SyncBridge's own
+        /// API address, for a Console other than SyncBridge's own
         #[arg(long)]
         url: Option<String>,
-        /// Reads it from standard input: `pass show lab | sbconsole token add --stdin`
+        /// Read the token from standard input
         #[arg(long)]
         stdin: bool,
     },
-    /// The tokens kept: never the tokens themselves
+    /// List saved tokens by name
     List,
-    /// What a token reaches, may do, and when it ends
+    /// Show a token's permissions and expiry date
     Show {
-        /// Its name (default: the one in use)
+        /// Name of a saved token (default: the current one)
         name: Option<String>,
     },
-    /// Uses this token from now on
-    Use { name: String },
-    /// Forgets a token here. It is revoked in Console
-    Remove { name: String },
+    /// Switch to another saved token
+    Use {
+        /// Name of a saved token
+        name: String,
+    },
+    /// Remove a saved token from this computer
+    ///
+    /// The token itself stays valid. To revoke it, use Console.
+    Remove {
+        /// Name of a saved token
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
 pub enum HostAction {
-    /// The hosts, and whether they are connected
+    /// List hosts with their state and version
+    #[command(after_help = "Examples:\n\
+                      # Find the hosts with a problem\n\
+                      host list --state problem --state lost\n\
+                      # Search the hosts that have a tag\n\
+                      host list lab --tag north")]
     List {
-        /// Those of this workspace: its name, or owner/name
+        #[command(flatten)]
+        like: HostsLike,
+        /// Filter by workspace (name or owner/name)
         #[arg(long)]
         workspace: Option<String>,
     },
-    /// One host: its state, its version
+    /// Show the state and details of a host
     Show,
-    /// Changes a host's name, description, location or tags in Console
+    /// Change a host's name, description, location or tags
     #[command(after_help = "Example: host set tags \"lab, north\" --host lab-1")]
     Set {
+        /// Field to change
         what: HostField,
-        /// "" takes it away. Tags have commas between them
+        /// New value, or "" to clear it
         #[arg(allow_hyphen_values = true)]
         value: String,
     },
-    /// Deletes a host from Console: the one told with --host
+    /// Delete a host from Console
+    ///
+    /// The host has to be given with --host, so that none is deleted by mistake.
     #[command(after_help = "Example: host delete --host acme/north/lab-1")]
     Delete,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum HostField {
-    /// Letters, digits, . _ -
+    /// Letters, digits, `.`, `_` and `-`
     Name,
-    /// What it is for, in a line
+    /// Short description
     Description,
-    /// One its workspace has already
+    /// One of the workspace's existing locations
     Location,
-    /// All of them
+    /// List separated by commas. Replaces the current tags
     Tags,
 }
 
 #[derive(Subcommand)]
 pub enum WorkspaceAction {
-    /// The workspaces, and what the token may do in them
+    /// List workspaces and your permissions in them
     List,
-    /// One workspace, with its settings if the token may change them
+    /// Show a workspace and its settings
+    ///
+    /// The settings are shown only if the token has permission to change them.
     #[command(after_help = "Example: workspace show acme/north")]
     Show {
-        /// Its name, owner/name or id
+        /// Workspace name, owner/name or ID
         workspace: String,
     },
-    /// A new workspace of an organization
+    /// Create a workspace
     #[command(after_help = "Example: workspace create north --display-name \"North site\"")]
     Create {
-        /// Small letters, digits and -
+        /// Name of the workspace: lowercase letters, digits and `-`
         name: String,
-        /// Whose (default: the only one the token reaches)
+        /// Organization of the workspace. Needed only if the token has access to more than one
         #[arg(long)]
         organization: Option<String>,
-        /// What people see (default: its name)
+        /// Name shown in Console (default: the workspace name)
         #[arg(long, value_name = "NAME")]
         display_name: Option<String>,
     },
-    /// Changes a workspace's display name, or one of its settings
+    /// Change a workspace setting
     #[command(after_help = "Example: workspace set north alert-lost-after 10")]
     Set {
-        /// Its name, owner/name or id
+        /// Workspace name, owner/name or ID
         workspace: String,
+        /// Field to change
         what: WorkspaceField,
+        /// New value
         value: String,
     },
-    /// Deletes a workspace with its hosts. Its owners can restore it for 30 days
+    /// Delete a workspace and its hosts
+    ///
+    /// An owner can restore it in Console within 30 days.
     #[command(after_help = "Example: workspace delete acme/north")]
     Delete {
-        /// Its name, owner/name or id
+        /// Workspace name, owner/name or ID
         workspace: String,
     },
 }
@@ -266,65 +287,68 @@ pub enum WorkspaceAction {
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum WorkspaceField {
     DisplayName,
-    /// on or off: a host's lost link opens an alert
+    /// Alert when a host loses its connection (on or off)
     AlertHostLost,
-    /// The minutes a link is lost before that
+    /// Minutes without a connection before the alert
     AlertLostAfter,
-    /// on or off: a worker's problem opens an alert
+    /// Alert when a worker has a problem or waits for a permission (on or off)
     AlertWorkerProblem,
-    /// The days resolved alerts and activity are kept
+    /// Days to keep resolved alerts and activity
     RetentionDays,
-    /// on or off: its workers' configurations are kept in Console
+    /// Back up worker configurations in Console (on or off)
     WorkerBackup,
 }
 
 #[derive(Subcommand)]
 pub enum AccessAction {
-    /// The packages, and until when
+    /// List the private and paid packages of a workspace
     #[command(after_help = "Example: access list acme/north")]
     List {
-        /// Its name, owner/name or id
+        /// Workspace name, owner/name or ID
         workspace: String,
     },
-    /// Adds a package by its publisher's code: asked for, and not shown
+    /// Add a package with an access code
+    ///
+    /// Asks for the access code you got from the publisher of the package. A code can be used once.
     #[command(after_help = "Example: access add acme/north")]
     Add {
-        /// Its name, owner/name or id
+        /// Workspace name, owner/name or ID
         workspace: String,
-        /// Takes the code from this file
+        /// File to read the access code from, instead of asking
         #[arg(long, value_name = "FILE")]
         file: Option<PathBuf>,
     },
-    /// Takes a package back from the workspace
+    /// Remove a workspace's access to a package
     #[command(after_help = "Example: access remove acme/north @acme/hl7")]
     Remove {
-        /// Its name, owner/name or id
+        /// Workspace name, owner/name or ID
         workspace: String,
-        /// Its name: @org/name
+        /// Package name, for example @acme/hl7
         package: String,
     },
 }
 
 #[derive(Subcommand)]
 pub enum OrganizationAction {
-    /// The organizations, and what the token may do in them
+    /// List organizations and your permissions in them
     List,
-    /// One organization, as its page tells it
+    /// Show an organization's page
     #[command(after_help = "Example: organization show acme")]
     Show {
-        /// Its name or id
+        /// Organization name or ID
         organization: String,
     },
-    /// Changes what an organization's page tells
+    /// Edit an organization's page
     #[command(after_help = "Example: organization set acme readme --file README.md")]
     Set {
-        /// Its name or id
+        /// Organization name or ID
         organization: String,
+        /// Field to change
         what: OrganizationField,
-        /// "" takes it away
+        /// New value, or "" to clear it
         #[arg(allow_hyphen_values = true)]
         value: Option<String>,
-        /// Takes this file's text for it
+        /// File to read the value from
         #[arg(long, value_name = "FILE", conflicts_with = "value")]
         file: Option<PathBuf>,
     },
@@ -333,12 +357,12 @@ pub enum OrganizationAction {
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OrganizationField {
     DisplayName,
-    /// What it is, in a line
+    /// Short description
     Description,
     /// An https address
     Website,
     Email,
-    /// Its code in two letters: TR
+    /// Two-letter country code, for example TR
     Country,
     /// https://github.com/...
     Github,
@@ -350,7 +374,7 @@ pub enum OrganizationField {
     Youtube,
     /// Any https address
     OtherLink,
-    /// About it, in Markdown
+    /// Text of the page, in Markdown
     Readme,
 }
 
@@ -371,25 +395,31 @@ typed_by_name! { HostField WorkspaceField OrganizationField }
 
 #[derive(Subcommand)]
 pub enum ActivityAction {
-    /// The newest first. Give --host, --workspace or --organization
-    #[command(after_help = "Example: activity list --workspace acme/north --kind host")]
+    /// List activity, newest first
+    ///
+    /// Choose what to look at with --host, --workspace or --organization.
+    #[command(after_help = "Examples:\n\
+                      # Show what was done in a workspace and on its hosts\n\
+                      activity list --workspace acme/north\n\
+                      # Show only the changes to hosts\n\
+                      activity list --workspace acme/north --kind host")]
     List {
-        /// In this workspace, on all its hosts
+        /// Workspace to show the activity of, with its hosts
         #[arg(long)]
         workspace: Option<String>,
-        /// In this organization itself
+        /// Organization to show the activity of, without its workspaces
         #[arg(long)]
         organization: Option<String>,
-        /// Of the organization's packages
+        /// Activity on the organization's packages
         #[arg(long, requires = "organization")]
         packages: bool,
-        /// Of this kind: what is before the dot in an action
+        /// Filter by kind, for example host or token
         #[arg(long)]
         kind: Option<String>,
-        /// Those older than this one: its id
+        /// Show only entries older than the entry with the ID <id>
         #[arg(long, value_name = "ID")]
         before: Option<String>,
-        /// This many at most
+        /// Maximum number of entries
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=200))]
         lines: u32,
     },
@@ -397,65 +427,153 @@ pub enum ActivityAction {
 
 #[derive(Subcommand)]
 pub enum MaintenanceAction {
-    /// Opens no alerts for the host for a while
+    /// Pause alerts for a while
+    ///
+    /// No new alerts are opened for the host during maintenance. It ends by itself when the time is
+    /// over.
     Start {
-        /// For this long: 30m, 2h, 1d (30d at most)
+        /// How long, for example 30m, 2h or 1d (at most 30d)
         #[arg(long = "for", value_name = "TIME")]
         time: String,
-        /// Why, for whoever looks at the host
+        /// Note shown on the host in Console
         #[arg(long)]
         note: Option<String>,
     },
-    /// Opens alerts again
+    /// End maintenance early and turn alerts back on
     End,
 }
 
 #[derive(Subcommand)]
 pub enum AlertAction {
-    /// The alerts, newest first
+    /// List a host's alerts, newest first
     List {
-        /// Those not resolved
-        #[arg(long)]
+        /// Show only open alerts
+        #[arg(long, conflicts_with = "resolved")]
         open: bool,
+        /// Show only resolved alerts
+        #[arg(long)]
+        resolved: bool,
+        /// Show only alerts older than the alert with the ID <id>
+        #[arg(long, value_name = "ID")]
+        before: Option<String>,
+        /// Maximum number of alerts
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=200))]
+        lines: u32,
     },
-    /// Marks an alert as seen, in your name
-    MarkSeen { alert: String },
+    /// Mark an alert as seen
+    ///
+    /// Console shows that you have seen it.
+    MarkSeen {
+        /// Alert ID from `alert list`
+        alert: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum WorkersAction {
+    /// List workers with their state and problems
+    ///
+    /// An ↑ after a version means that an update is available. Columns that do not fit the terminal
+    /// are left out.
+    #[command(after_help = "Examples:\n\
+                      # Find the workers with a problem\n\
+                      workers list --state unhealthy --state invalid\n\
+                      # Search by name, group, app or ID\n\
+                      workers list hl7")]
+    List(WorkersLike),
+    /// Create a worker from a configuration file
+    ///
+    /// The worker is not started.
+    Create {
+        /// Configuration file from `worker profile show --save` or the web UI
+        file: PathBuf,
+    },
+    /// Start one or more workers
+    ///
+    /// With --all or --group, starts the ones that are stopped. Waits up to 60 seconds.
+    Start(Which),
+    /// Stop one or more workers
+    ///
+    /// With --all or --group, asks for confirmation first. Waits up to 60 seconds.
+    Stop(Which),
+    /// Restart one or more workers
+    ///
+    /// With --all or --group, restarts the ones that are running and asks for confirmation first.
+    /// Waits up to 60 seconds.
+    Restart(Which),
 }
 
 #[derive(Subcommand)]
 pub enum WorkerAction {
-    /// The workers and their states
-    List,
-    /// One worker: its state, its components
-    Show { worker: String },
-    /// Starts workers
-    Start(Which),
-    /// Stops workers
-    Stop(Which),
-    /// Stops workers and starts them again
-    Restart(Which),
-    /// A new worker from a configuration, not started
-    Create {
-        /// As `profile show` prints it, or as the web UI exports it
-        file: PathBuf,
+    /// Show a worker's state, version and components
+    Show {
+        /// Worker name or ID (the first 3 characters of the ID are enough)
+        worker: String,
     },
-    /// Deletes a worker with its configuration and logs
-    Delete { worker: String },
+    /// Start a worker
+    ///
+    /// Waits up to 60 seconds for it to start.
+    Start(One),
+    /// Stop a worker
+    ///
+    /// Waits up to 60 seconds for it to stop.
+    Stop(One),
+    /// Restart a worker
+    ///
+    /// Waits up to 60 seconds for it to start again.
+    Restart(One),
+    /// Delete a worker with its configuration and logs
+    ///
+    /// A running worker is stopped first. This cannot be undone.
+    Delete {
+        /// Worker name or ID (the first 3 characters of the ID are enough)
+        worker: String,
+    },
+    /// View and change a worker's configuration
+    #[command(arg_required_else_help = true)]
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+    /// Read a worker's log
+    #[command(arg_required_else_help = true)]
+    Log {
+        #[command(subcommand)]
+        action: LogAction,
+    },
 }
 
 #[derive(Subcommand)]
 pub enum LogAction {
-    /// The last records, oldest first
-    #[command(after_help = "Example: log show hl7-router --level warn --since 10m")]
-    Show(LogArgs),
-    /// The last records, then what comes (Ctrl-C ends it)
-    #[command(after_help = "Example: log follow hl7-router --level warn")]
-    Follow(LogArgs),
+    /// Show recent records of a worker's log
+    #[command(after_help = "Examples:\n\
+                      # Show the last 100 records\n\
+                      worker log show hl7-router\n\
+                      # Show the warnings and errors of the last 10 minutes\n\
+                      worker log show hl7-router --level warn --since 10m\n\
+                      # Show one hour of a day\n\
+                      worker log show hl7-router --since \"2027-01-01 14:00\" --until \"2027-01-01 15:00\"")]
+    Show(LogShow),
+    /// Follow a worker's log live (Ctrl-C to stop)
+    #[command(after_help = "Examples:\n\
+                      # Follow the log\n\
+                      worker log live hl7-router\n\
+                      # Follow only warnings and errors\n\
+                      worker log live hl7-router --level warn")]
+    Live(LogArgs),
+}
+
+#[derive(Args, Clone)]
+pub struct LogShow {
+    #[command(flatten)]
+    pub of: LogArgs,
+    #[command(flatten)]
+    pub span: LogSpan,
 }
 
 #[derive(Args, Clone)]
 pub struct LogArgs {
-    /// Its name or id
+    /// Worker name or ID (the first 3 characters of the ID are enough)
     pub worker: String,
     #[command(flatten)]
     pub pick: LogPick,
@@ -463,13 +581,26 @@ pub struct LogArgs {
 
 #[derive(Subcommand)]
 pub enum PackageAction {
-    /// The packages installed, and the workers that use them
-    List,
-    /// Installs a package from the registry, and what it needs
-    #[command(after_help = "Example: package install @acme/hl7@^2.0.0 --plan")]
+    /// List installed packages and their usage
+    #[command(after_help = "Example: package list hl7")]
+    List(PackagesLike),
+    /// Install a package from the registry
+    ///
+    /// The packages it needs are installed too.
+    #[command(after_help = "Examples:\n\
+                      # Install the newest version\n\
+                      package install @acme/hl7\n\
+                      # See what a version range would install\n\
+                      package install @acme/hl7@^2.0.0 --plan")]
     Install(InstallArgs),
-    /// Removes a package, all its versions if none is told
-    #[command(after_help = "Example: package remove @acme/hl7 --version 2.0.1")]
+    /// Remove a package, or some of its versions
+    ///
+    /// Refused while a worker or another package needs it.
+    #[command(after_help = "Examples:\n\
+                      # Remove a package\n\
+                      package remove @acme/hl7\n\
+                      # Remove one of its versions\n\
+                      package remove @acme/hl7 --version 2.0.1")]
     Remove(RemoveArgs),
 }
 
@@ -477,12 +608,21 @@ pub enum PackageAction {
 pub enum VersionCommand {
     #[command(flatten)]
     Shared(VersionAction),
-    /// Restarts SyncBridge with another version. Failing, it goes back by itself
-    #[command(after_help = "Example: version switch 1.44.0")]
+    /// Switch to another version and restart SyncBridge
+    ///
+    /// The new version starts on trial. If it fails, SyncBridge goes back to the old one by itself.
+    /// `system version show` tells how the switch would affect the workers.
+    #[command(after_help = "Examples:\n\
+                      # Switch to a version\n\
+                      system version switch 1.44.0\n\
+                      # Return to the version SyncBridge was installed with\n\
+                      system version switch factory")]
+    #[command(display_order = 3)]
     Switch {
-        /// One kept, or `factory`: the one it was installed with
+        /// Version from `system version list`, or `factory` for the one SyncBridge was installed
+        /// with
         version: String,
-        /// Does not wait for the end
+        /// Don't wait for it to finish
         #[arg(long)]
         no_wait: bool,
     },
@@ -492,11 +632,19 @@ pub enum VersionCommand {
 pub enum SystemCommand {
     #[command(flatten)]
     Shared(SystemAction),
-    /// Restarts the host's machine itself
+    /// Reboot the host's machine
+    ///
+    /// Works only if SyncBridge was installed from the Linux package.
     Reboot {
-        /// Does not wait for the end
+        /// Don't wait for it to finish
         #[arg(long)]
         no_wait: bool,
+    },
+    /// Update SyncBridge, or go back to an earlier version
+    #[command(arg_required_else_help = true)]
+    Version {
+        #[command(subcommand)]
+        action: VersionCommand,
     },
 }
 
@@ -507,5 +655,14 @@ mod tests {
     #[test]
     fn is_well_made() {
         super::Cli::command().debug_assert();
+    }
+
+    /// Each is read alone, in a list or on a page of its own
+    #[test]
+    fn tells_what_each_is_about() {
+        let unclear = sbcommon::help::unclear(&super::Cli::command());
+        assert!(unclear.is_empty(), "{}", unclear.join("\n"));
+        let wrong = sbcommon::help::wrong_examples(&super::Cli::command());
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

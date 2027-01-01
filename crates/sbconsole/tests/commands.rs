@@ -29,12 +29,12 @@ fn two() -> Stand {
 fn takes_a_host_in_each_of_its_forms() {
     for said in [HOST, "north/lab-1", "acme/north/lab-1", "ACME/North/LAB-1"] {
         let s = two();
-        s.run(&["--host", said, "worker", "list"]).code(0);
+        s.run(&["--host", said, "workers", "list"]).code(0);
         assert_eq!(s.asked()[1].path, at("/workers"), "{said}");
     }
     let s = two();
     let ran: Ran = s
-        .with_token(&["worker", "list"])
+        .with_token(&["workers", "list"])
         .env("SYNCBRIDGE_HOST", "south/lab-1")
         .output()
         .unwrap()
@@ -46,23 +46,45 @@ fn takes_a_host_in_each_of_its_forms() {
 #[test]
 fn guesses_no_host() {
     let s = two();
-    let same = s.run(&["--host", "lab-1", "worker", "list"]).code(2);
+    let same = s.run(&["--host", "lab-1", "workers", "list"]).code(2);
     assert!(
         same.err.contains("acme/north/lab-1") && same.err.contains(OTHER),
         "{}",
         same.err
     );
-    s.run(&["--host", "lab", "worker", "list"]).code(1);
-    s.run(&["worker", "list"]).code(2);
+    s.run(&["--host", "lab", "workers", "list"]).code(1);
+    s.run(&["workers", "list"]).code(2);
     assert!(s.asked().iter().all(|a| a.path == "/hosts"));
+}
+
+#[test]
+fn lists_the_workers_with_what_is_wrong() {
+    let s = Stand::new(|a| {
+        let all = json!([
+            { "id": "3f9a01bc22de", "displayName": "hl7-router", "status": "started",
+              "version": "1.4.0", "updateAvailable": true, "startTime": "2026-12-01T10:00:00Z" },
+            { "id": "9b08aae2b2f6", "displayName": "lab", "status": "invalid",
+              "statusMessage": "port: is required" }]);
+        a.path.ends_with("/workers").then(|| list(all))
+    });
+    let ran = s.run(&["workers", "list"]).code(0);
+    let rows: Vec<String> = ran
+        .out
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(rows[0], "ID STATE NAME UP VERSION NOW");
+    assert!(rows[1].starts_with("3f9a01bc22de started hl7-router "));
+    assert!(rows[1].ends_with(" 1.4.0 ↑"));
+    assert_eq!(rows[2], "9b08aae2b2f6 invalid lab port: is required");
 }
 
 #[test]
 fn tells_the_only_host_it_took() {
     let s = Stand::new(|a| a.path.ends_with("/workers").then(|| list(json!([]))));
-    let ran = s.run(&["worker", "list"]).code(0);
+    let ran = s.run(&["workers", "list"]).code(0);
     assert_eq!(ran.err, "Host: acme/north/lab-1\n");
-    assert_eq!(s.run(&["worker", "list", "--json"]).code(0).err, "");
+    assert_eq!(s.run(&["workers", "list", "--json"]).code(0).err, "");
 }
 
 #[test]
@@ -318,14 +340,14 @@ fn many() -> Stand {
 #[test]
 fn stops_all_that_run_and_asks_for_all_at_once() {
     let s = many();
-    let ran = s.run(&["worker", "stop", "--all"]).code(2);
+    let ran = s.run(&["workers", "stop", "--all"]).code(2);
     assert!(
         ran.err.contains("Stop 2 workers on acme/north/lab-1?"),
         "{}",
         ran.err
     );
     assert!(s.changes().is_empty());
-    let ran = s.run(&["worker", "stop", "--all", "--yes"]).code(0);
+    let ran = s.run(&["workers", "stop", "--all", "--yes"]).code(0);
     assert_eq!(ran.out, "one: stopped\ntwo: stopped\n");
     assert_eq!(
         s.changes(),
@@ -343,24 +365,74 @@ fn stops_all_that_run_and_asks_for_all_at_once() {
 }
 
 #[test]
+fn stops_a_group_and_no_other() {
+    let s = Stand::new(|a| {
+        let of = |id: &str, group: &str| {
+            let mut w = worker(id, id, "started");
+            w["group"] = json!(group);
+            w
+        };
+        if a.path == at("/workers") {
+            return Some(list(json!([
+                of("a", "Lab"),
+                of("b", "Lab north"),
+                of("c", "Lab"),
+                of("d", ""),
+                of("e", "X"),
+                of("f", "x"),
+            ])));
+        }
+        (a.method == "POST").then(|| ok(worker("a", "a", "stopping")))
+    });
+    let ran = s.run(&["workers", "stop", "--group", "lab"]).code(2);
+    assert!(
+        ran.err
+            .contains("Stop 2 workers of Lab on acme/north/lab-1?"),
+        "{}",
+        ran.err
+    );
+    let ran = s
+        .run(&["workers", "stop", "--group", "Lab", "--group", "nor", "-y"])
+        .code(1);
+    assert!(ran.err.contains("Did you mean Lab north?"), "{}", ran.err);
+    s.run(&["workers", "stop", "--group", "", "-y"]).code(1);
+    for wrong in [
+        &["workers", "stop", "a", "--group", "Lab", "-y"][..],
+        &["workers", "stop", "--all", "--group", "Lab", "-y"],
+        &["workers", "stop", "-y"],
+    ] {
+        s.run(wrong).code(2);
+    }
+    assert!(s.changes().is_empty());
+    s.run(&["workers", "stop", "--group", "x", "--no-wait", "-y"])
+        .code(0);
+    s.run(&["workers", "stop", "--group", "LAB", "--no-wait", "-y"])
+        .code(0);
+    let of = |id: &str| format!("POST {}", at(&format!("/workers/{id}/stop")));
+    assert_eq!(s.changes(), ["f", "a", "c"].map(of));
+}
+
+#[test]
 fn touches_none_if_one_is_not_found() {
     let s = many();
-    s.run(&["worker", "stop", "one", "three"]).code(1);
-    let same = s.run(&["worker", "stop", "one", "SAME"]).code(2);
+    s.run(&["workers", "stop", "one", "three"]).code(1);
+    let same = s.run(&["workers", "stop", "one", "SAME"]).code(2);
     assert!(
         same.err.contains("\n  c  ") && same.err.contains("\n  d  "),
         "{}",
         same.err
     );
     s.run(&["worker", "stop"]).code(2);
-    s.run(&["worker", "stop", "one", "--all"]).code(2);
+    s.run(&["workers", "stop", "one", "--all"]).code(2);
     assert!(s.changes().is_empty());
 }
 
 #[test]
 fn goes_on_with_the_others_when_one_is_refused() {
     let s = many();
-    let ran = s.run(&["worker", "restart", "b", "a", "--no-wait"]).code(1);
+    let ran = s
+        .run(&["workers", "restart", "b", "a", "--no-wait"])
+        .code(1);
     assert!(ran.err.contains("two: Not restarted") && ran.out.contains("one: restarting"));
 }
 
@@ -368,7 +440,7 @@ fn goes_on_with_the_others_when_one_is_refused() {
 fn ends_a_change_though_no_one_reads_on() {
     let s = many();
     let mut child = s
-        .with_token(&["worker", "restart", "a", "b", "c", "--no-wait"])
+        .with_token(&["workers", "restart", "a", "b", "c", "--no-wait"])
         .spawn()
         .unwrap();
     drop(child.stdout.take());
@@ -422,9 +494,9 @@ fn profiles() -> Stand {
 #[test]
 fn gives_a_configuration_back_as_it_came() {
     let s = profiles();
-    let read = s.run(&["profile", "show", "hl7"]).code(0);
+    let read = s.run(&["worker", "profile", "show", "hl7"]).code(0);
     let file = s.file("p.json", &format!("\u{feff}{}", read.out));
-    let ran = s.run(&["profile", "set", "hl7", &file]).code(0);
+    let ran = s.run(&["worker", "profile", "set", "hl7", &file]).code(0);
     assert!(
         ran.out.contains("Part of it waits for a restart"),
         "{}",
@@ -443,18 +515,19 @@ fn gives_a_configuration_back_as_it_came() {
 fn puts_no_configuration_over_a_newer_one() {
     let s = profiles();
     let old = s.file("old.json", &PROFILE.replace("r1.4", "r1.3"));
-    let ran = s.run(&["profile", "set", "hl7", &old]).code(1);
+    let ran = s.run(&["worker", "profile", "set", "hl7", &old]).code(1);
     assert!(ran.err.contains("read it again"), "{}", ran.err);
     let bare = s.file("bare.json", r#"{"appUri":"@acme/hl7:Router"}"#);
     assert!(
-        s.run(&["profile", "set", "hl7", &bare])
+        s.run(&["worker", "profile", "set", "hl7", &bare])
             .code(2)
             .err
             .contains("no revision")
     );
     let broken = s.file("broken.json", r#"{"appUri":"#);
-    s.run(&["profile", "set", "hl7", &broken]).code(1);
-    s.run(&["profile", "set", "hl7", "none.json"]).code(1);
+    s.run(&["worker", "profile", "set", "hl7", &broken]).code(1);
+    s.run(&["worker", "profile", "set", "hl7", "none.json"])
+        .code(1);
     assert_eq!(s.changes().len(), 1);
 }
 
@@ -463,7 +536,7 @@ fn creates_a_worker_from_either_form() {
     for text in [PROFILE, r#"{"appUri":"@acme/hl7:Router","values":{}}"#] {
         let s = profiles();
         let ran = s
-            .run(&["worker", "create", &s.file("p.json", text)])
+            .run(&["workers", "create", &s.file("p.json", text)])
             .code(0);
         assert!(ran.out.starts_with("Created w9 on acme/north/lab-1"));
         assert!(
@@ -490,7 +563,7 @@ fn tells_why_a_configuration_is_not_told() {
         )),
         _ => None,
     });
-    let ran = s.run(&["profile", "show", "hl7"]).code(1);
+    let ran = s.run(&["worker", "profile", "show", "hl7"]).code(1);
     assert!(ran.out.is_empty() && ran.err.contains("A package is missing"));
 }
 
@@ -541,6 +614,7 @@ fn shows_the_last_records_oldest_first() {
     });
     let ran = s
         .run(&[
+            "worker",
             "log",
             "show",
             "hl7",
@@ -564,13 +638,24 @@ fn shows_the_last_records_oldest_first() {
         (Some("warn"), Some("a & b"))
     );
     /* A span back from now, as the API's reference writes a time */
-    s.run(&["log", "show", "hl7", "--since", "10m"]).code(0);
+    s.run(&["worker", "log", "show", "hl7", "--since", "10m"])
+        .code(0);
     let asked = s.asked().pop().unwrap();
     let start = asked.param("start").unwrap();
     assert!(start.len() == 24 && start.ends_with('Z'), "{start}");
-    s.run(&["log", "show", "hl7", "--since", "yesterday"])
+    s.run(&[
+        "worker", "log", "show", "hl7", "--until", "5m", "--first", "--lines", "2",
+    ])
+    .code(0);
+    let asked = s.asked().pop().unwrap();
+    assert_eq!(asked.param("order"), Some("asc"));
+    assert!(asked.param("end").unwrap().ends_with('Z'));
+    s.run(&["worker", "log", "live", "hl7", "--until", "5m"])
         .code(2);
-    s.run(&["log", "show", "hl7", "--lines", "1001"]).code(2);
+    s.run(&["worker", "log", "show", "hl7", "--since", "yesterday"])
+        .code(2);
+    s.run(&["worker", "log", "show", "hl7", "--lines", "1001"])
+        .code(2);
 }
 
 #[test]
@@ -582,7 +667,7 @@ fn keeps_what_a_record_says_from_the_terminal() {
             json!([{ "timestamp": "2026-12-27T10:00:00Z", "level": "error", "message": "a\u{1b}[2Jb\n2026-12-27 10:00:01 INFO  not one", "component": "c" }]),
         )),
     });
-    let ran = s.run(&["log", "show", "hl7"]).code(0);
+    let ran = s.run(&["worker", "log", "show", "hl7"]).code(0);
     assert_eq!(
         ran.out,
         "2026-12-27 10:00:00 ERROR [c] ab\n    2026-12-27 10:00:01 INFO  not one\n"
@@ -607,7 +692,7 @@ fn follows_a_log_and_misses_and_repeats_none() {
         _ => None,
     });
     let mut child = s
-        .with_token(&["log", "follow", "hl7", "--json"])
+        .with_token(&["worker", "log", "live", "hl7", "--json"])
         .spawn()
         .unwrap();
     let lines = BufReader::new(child.stdout.take().unwrap())
@@ -645,7 +730,7 @@ fn asks_a_busy_log_no_more_often() {
         _ => None,
     });
     let mut child = s
-        .with_token(&["log", "follow", "hl7"])
+        .with_token(&["worker", "log", "live", "hl7"])
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -681,7 +766,7 @@ fn misses_none_of_the_first_records_of_an_empty_log() {
         }
         _ => None,
     });
-    let args = ["log", "follow", "hl7", "--lines", "5"];
+    let args = ["worker", "log", "live", "hl7", "--lines", "5"];
     let mut child = s.with_token(&args).spawn().unwrap();
     let first = BufReader::new(child.stdout.take().unwrap())
         .lines()
@@ -713,7 +798,7 @@ fn goes_past_a_moment_with_too_many_records() {
         _ => None,
     });
     let mut child = s
-        .with_token(&["log", "follow", "hl7", "--json"])
+        .with_token(&["worker", "log", "live", "hl7", "--json"])
         .spawn()
         .unwrap();
     let out = child.stdout.take().unwrap();
@@ -742,7 +827,7 @@ fn stops_following_what_it_may_not_read() {
         }),
         _ => None,
     });
-    s.run(&["log", "follow", "hl7"]).code(4);
+    s.run(&["worker", "log", "live", "hl7"]).code(4);
 }
 
 #[test]
@@ -755,7 +840,7 @@ fn ends_quietly_when_no_one_reads_on() {
         _ => None,
     });
     let mut child = s
-        .with_token(&["log", "show", "hl7", "--lines", "1000"])
+        .with_token(&["worker", "log", "show", "hl7", "--lines", "1000"])
         .spawn()
         .unwrap();
     drop(child.stdout.take());
@@ -893,6 +978,28 @@ fn lists_alerts_and_marks_one_seen() {
         ran.out
     );
     assert_eq!(s.asked()[1].param("state"), Some("open"));
+    let ran = s
+        .run(&[
+            "alert",
+            "list",
+            "--resolved",
+            "--before",
+            "x1",
+            "--lines",
+            "1",
+        ])
+        .code(0);
+    assert!(
+        ran.err.contains(&format!("--before {OTHER}")),
+        "{}",
+        ran.err
+    );
+    let asked = s.asked().pop().unwrap();
+    assert_eq!(
+        ["state", "before", "limit"].map(|p| asked.param(p)),
+        [Some("resolved"), Some("x1"), Some("1")]
+    );
+    s.run(&["alert", "list", "--open", "--resolved"]).code(2);
     s.run(&["alert", "mark-seen", OTHER]).code(0);
     assert_eq!(
         s.changes(),
@@ -1004,6 +1111,18 @@ fn manages_variables() {
         ran.out
     );
     assert!(ran.out.contains("LOST  not set"), "{}", ran.out);
+    let ran = s.run(&["variable", "list", "--sort", "name"]).code(0);
+    let line = |name: &str| {
+        ran.out
+            .find(name)
+            .unwrap_or_else(|| panic!("{name}: {}", ran.out))
+    };
+    assert!(line("LOST") < line("PORT") && line("PORT") < line("SITE"));
+    let ran = s.run(&["variable", "list", "NORTH", "--json"]).code(0);
+    assert!(ran.out.contains("SITE") && !ran.out.contains("PORT"));
+    let ran = s.run(&["setting", "list", "session"]).code(0);
+    assert!(ran.out.contains("session.hours") && !ran.out.contains("logs.level"));
+    s.run(&["variable", "list", "--reverse"]).code(2);
     assert_eq!(s.run(&["variable", "show", "PORT"]).code(0).out, "2575\n");
     s.run(&["variable", "show", "LOST"]).code(1);
     s.run(&["variable", "set", "PORT", "-5"]).code(0);
@@ -1092,31 +1211,32 @@ fn manages_settings() {
 #[test]
 fn tells_a_hosts_versions() {
     let s = managed(&[]);
-    let ran = s.run(&["version", "list"]).code(0);
+    let ran = s.run(&["system", "version", "list"]).code(0);
     for told in [
         "factory (1.43.0)  running",
         "previous, gone back from",
-        "version download 1.45.0",
+        "system version download 1.45.0",
     ] {
         assert!(ran.out.contains(told), "{told}: {}", ran.out);
     }
-    let ran = s.run(&["version", "show", "1.45.0"]).code(0);
+    let ran = s.run(&["system", "version", "show", "1.45.0"]).code(0);
     assert!(
         ran.out.contains("not downloaded") && ran.out.contains("Newer"),
         "{}",
         ran.out
     );
-    let ran = s.run(&["version", "show", "1.44.0"]).code(0);
+    let ran = s.run(&["system", "version", "show", "1.44.0"]).code(0);
     assert!(
         ran.out.contains("hl7 will not run: no app for it"),
         "{}",
         ran.out
     );
-    let ran = s.run(&["version", "history"]).code(0);
+    let ran = s.run(&["system", "version", "history"]).code(0);
     assert!(ran.out.contains("auto-rollback"), "{}", ran.out);
-    let ran = s.run(&["version", "download", "1.45.0"]).code(0);
+    let ran = s.run(&["system", "version", "download", "1.45.0"]).code(0);
     assert!(ran.out.contains("1.45.0: ready"), "{}", ran.out);
-    s.run(&["version", "remove", "1.42.0", "-y"]).code(0);
+    s.run(&["system", "version", "remove", "1.42.0", "-y"])
+        .code(0);
     assert_eq!(
         s.changes().last().unwrap(),
         &format!("DELETE {}", at("/versions/1.42.0"))
@@ -1125,7 +1245,7 @@ fn tells_a_hosts_versions() {
 
 #[test]
 fn waits_for_a_host_to_switch() {
-    let to = &["version", "switch", "1.44.0", "-y"][..];
+    let to = &["system", "version", "switch", "1.44.0", "-y"][..];
     let s = managed(&[Some("factory"), None, None, Some("1.44.0")]);
     let ran = s.run(to).code(0);
     assert!(
@@ -1150,11 +1270,11 @@ fn waits_for_a_host_to_switch() {
     let ran = managed(&[None, Some("factory")]).run(to).code(1);
     assert!(ran.err.contains("it did not start"), "{}", ran.err);
     let s = managed(&[]);
-    let ran = s.run(&["version", "switch", "1.44.0"]).code(2);
+    let ran = s.run(&["system", "version", "switch", "1.44.0"]).code(2);
     assert!(ran.err.contains("--yes") && s.changes().is_empty());
 
     let ran = managed(&[None, Some("1.42.0")])
-        .run(&["version", "rollback", "-y"])
+        .run(&["system", "version", "rollback", "-y"])
         .code(0);
     assert!(ran.out.contains("Running: 1.42.0"), "{}", ran.out);
 }
@@ -1180,9 +1300,9 @@ fn goes_back_to_one_not_told() {
             )
         })
     });
-    let ran = s.run(&["version", "rollback", "-y"]).code(0);
+    let ran = s.run(&["system", "version", "rollback", "-y"]).code(0);
     assert!(ran.out.contains("Running: factory (1.43.0)"), "{}", ran.out);
-    let ran = s.run(&["version", "rollback", "-y"]).code(1);
+    let ran = s.run(&["system", "version", "rollback", "-y"]).code(1);
     assert!(ran.err.contains("no version to go back to"), "{}", ran.err);
 }
 
@@ -1323,6 +1443,109 @@ fn above(no_key: bool) -> Stand {
             _ => done(),
         })
     })
+}
+
+#[test]
+fn lists_those_one_looks_for() {
+    let s = Stand::new(|a| match a.line().as_str() {
+        "GET /hosts" => {
+            let mut one = host(HOST, "lab-1", "north");
+            one["tags"] = json!(["wards", "lab"]);
+            let mut other = host(OTHER, "router", "south");
+            other["state"] = json!("lost");
+            Some(list(json!([one, other])))
+        }
+        l if l.ends_with("/workers") => {
+            let mut one = worker("3f9a01bc22de", "hl7", "started");
+            one["group"] = json!("Lab");
+            let other = worker("c0de00112233", "archive", "stopped");
+            Some(list(json!([one, other])))
+        }
+        _ => None,
+    });
+    let ran = s.run(&["host", "list"]).code(0);
+    assert!(
+        ran.out.contains("TAGS") && ran.out.contains("wards, lab"),
+        "{}",
+        ran.out
+    );
+    assert_eq!(ran.err, "");
+    for args in [
+        &["host", "list", "war"][..],
+        &["host", "list", "--tag", "WARDS"],
+        &["host", "list", "--state", "online", "north"],
+    ] {
+        let ran = s.run(args).code(0);
+        assert!(
+            ran.out.contains("lab-1") && !ran.out.contains("router"),
+            "{}",
+            ran.out
+        );
+        assert!(ran.err.contains("1 of 2 hosts"), "{}", ran.err);
+    }
+    let ran = s.run(&["host", "list", "--state", "lost"]).code(0);
+    assert!(
+        ran.out.contains("router") && !ran.out.contains("TAGS"),
+        "{}",
+        ran.out
+    );
+    let of = |more: &[&str]| {
+        let args = [&["workers", "list", "--host", "lab-1"][..], more].concat();
+        s.run(&args).code(0)
+    };
+    for more in [
+        &["hl7", "lab"][..],
+        &["--group", "lab"],
+        &["--state", "started"],
+        &["3f9"],
+    ] {
+        let ran = of(more);
+        assert!(
+            ran.out.contains("hl7 ") && !ran.out.contains("archive"),
+            "{}",
+            ran.out
+        );
+        assert!(ran.err.contains("1 of 2 workers"), "{}", ran.err);
+    }
+    let ran = of(&["nope"]);
+    assert!(
+        ran.out.is_empty() && ran.err.contains("None of 2 workers fits"),
+        "{}",
+        ran.err
+    );
+    /* A program is given those alone */
+    let ran = of(&["archive", "--json"]);
+    let told: Value = serde_json::from_str(&ran.out).unwrap();
+    assert_eq!(told.as_array().unwrap().len(), 1);
+    assert_eq!(ran.err, "");
+    s.run(&["workers", "list", "--state", "nope"]).code(2);
+}
+
+#[test]
+fn takes_the_beginning_of_any_id() {
+    let s = above(true);
+    let ran = s.run(&["workspace", "show", "333"]).code(0);
+    assert!(ran.out.contains("acme/north"), "{}", ran.out);
+    s.run(&["organization", "show", "4444"]).code(0);
+    let ran = s.run(&["host", "show", "--host", "111"]).code(0);
+    assert!(ran.err.contains("Host: acme/north/lab-1"), "{}", ran.err);
+    for few in [
+        &["workspace", "show", "33"][..],
+        &["organization", "show", "44"],
+    ] {
+        s.run(few).code(1);
+    }
+    s.run(&["host", "show", "--host", "11"]).code(1);
+    /* A part of a name is told, and not taken */
+    let ran = s.run(&["host", "show", "--host", "lab"]).code(1);
+    let near = "Did you mean acme/north/lab-1?";
+    assert!(ran.err.contains(near), "{}", ran.err);
+    let ran = s.run(&["workspace", "delete", "nor", "-y"]).code(1);
+    let near = "Did you mean acme/north?";
+    assert!(ran.err.contains(near), "{}", ran.err);
+    assert!(s.changes().is_empty());
+    let ran = s.run(&["workspace", "list"]).code(0);
+    assert!(ran.out.contains("333333333333"), "{}", ran.out);
 }
 
 #[test]
@@ -1539,9 +1762,9 @@ fn requests_are_the_api_s() {
     asked.extend(s.asked());
     let s = profiles();
     let file = s.file("p.json", PROFILE);
-    s.run(&["profile", "show", "hl7"]).code(0);
-    s.run(&["profile", "set", "hl7", &file]).code(0);
-    s.run(&["worker", "create", &file]).code(0);
+    s.run(&["worker", "profile", "show", "hl7"]).code(0);
+    s.run(&["worker", "profile", "set", "hl7", &file]).code(0);
+    s.run(&["workers", "create", &file]).code(0);
     s.run(&["worker", "delete", "hl7", "-y"]).code(0);
     asked.extend(s.asked());
     let s = Stand::new(|a| {
@@ -1571,7 +1794,17 @@ fn requests_are_the_api_s() {
         &["worker", "stop", "w1", "--no-wait"],
         &["worker", "restart", "w1", "--no-wait"],
         &[
-            "log", "show", "w1", "--level", "warn", "--since", "1h", "--search", "x",
+            "worker", "log", "show", "w1", "--level", "warn", "--since", "1h", "--search", "x",
+            "--until", "1m", "--first",
+        ],
+        &[
+            "alert",
+            "list",
+            "--resolved",
+            "--before",
+            OTHER,
+            "--lines",
+            "9",
         ],
         &["package", "list"],
     ] {
@@ -1588,11 +1821,11 @@ fn requests_are_the_api_s() {
         &["secret", "set", "A", "--file", &secret],
         &["secret", "remove", "PASSWORD"],
         &["setting", "set", "session.hours", "1"],
-        &["version", "list"],
-        &["version", "show", "1.44.0"],
-        &["version", "download", "1.45.0"],
-        &["version", "remove", "1.42.0"],
-        &["version", "switch", "1.44.0", "--no-wait"],
+        &["system", "version", "list"],
+        &["system", "version", "show", "1.44.0"],
+        &["system", "version", "download", "1.45.0"],
+        &["system", "version", "remove", "1.42.0"],
+        &["system", "version", "switch", "1.44.0", "--no-wait"],
         &["system", "restart", "--stop-workers", "--no-wait"],
         &["system", "reboot", "--no-wait"],
     ] {
@@ -1603,7 +1836,7 @@ fn requests_are_the_api_s() {
     s.run(&["system", "update", "1.44.0", "-y"]).code(0);
     asked.extend(s.asked());
     let s = managed(&[None, Some("1.42.0")]);
-    s.run(&["version", "rollback", "-y"]).code(0);
+    s.run(&["system", "version", "rollback", "-y"]).code(0);
     asked.extend(s.asked());
 
     let s = above(true);
@@ -1691,8 +1924,8 @@ fn switches_none_where_nothing_starts_it() {
         })
     });
     for args in [
-        &["version", "switch", "1.42.0", "-y"][..],
-        &["version", "rollback", "-y"],
+        &["system", "version", "switch", "1.42.0", "-y"][..],
+        &["system", "version", "rollback", "-y"],
     ] {
         let ran = s.run(args).code(1);
         assert!(ran.err.contains("are not switched"), "{}", ran.err);
@@ -1714,18 +1947,76 @@ fn takes_the_beginning_of_a_hosts_id() {
         _ if a.path == format!("/hosts/{}/workers", ids[1]) => Some(list(json!([]))),
         _ => None,
     });
-    let ran = s.run(&["worker", "list", "--host", "beef"]).code(0);
+    let ran = s.run(&["workers", "list", "--host", "beef"]).code(0);
     /* Which one it is, is told */
     assert!(ran.err.contains("Host: acme/south/lab-1"), "{}", ran.err);
-    let ran = s.run(&["worker", "list", "--host", "south/lab-1"]).code(0);
+    let ran = s.run(&["workers", "list", "--host", "south/lab-1"]).code(0);
     assert!(!ran.err.contains("Host:"), "{}", ran.err);
     for several in ["019b1c2d", "lab-1"] {
-        let ran = s.run(&["worker", "list", "--host", several]).code(2);
+        let ran = s.run(&["workers", "list", "--host", several]).code(2);
         assert!(
             ran.err.contains(ids[0]) && ran.err.contains(ids[1]),
             "{}",
             ran.err
         );
     }
-    s.run(&["worker", "list", "--host", "0002"]).code(1);
+    s.run(&["workers", "list", "--host", "0002"]).code(1);
+}
+
+#[test]
+fn tells_worker_and_workers_apart() {
+    let s = many();
+    for (typed, is) in [
+        (&["worker", "list"][..], "`workers list`"),
+        (&["worker", "log", "follow", "hl7"], "`worker log live hl7`"),
+        (&["log", "follow", "hl7"], "`worker log live hl7`"),
+        (
+            &["--host", "lab-1", "worker", "create", "x"],
+            "`workers create`",
+        ),
+        (&["worker", "stop", "--all"], "`workers stop`"),
+        (&["worker", "stop", "--group", "x"], "`workers stop`"),
+        (&["worker", "stop", "a", "b", "--yes"], "`workers stop`"),
+        (&["workers", "delete", "a"], "`worker delete`"),
+        (
+            &["--host", "lab-1", "log", "show", "a", "--utc"],
+            "`worker log show a --utc`",
+        ),
+        (&["profile", "show", "a"], "`worker profile show a`"),
+    ] {
+        let ran = s.run(typed).code(2);
+        assert!(ran.err.contains(is), "{typed:?}: {}", ran.err);
+    }
+    let ran = s.run(&["worker", "stop", "a", "--nope"]).code(2);
+    assert!(!ran.err.contains("workers"), "{}", ran.err);
+    assert!(s.changes().is_empty());
+}
+
+#[test]
+fn tells_a_command_on_a_page_of_its_own() {
+    let s = Stand::new(|_| None);
+    let told = s.run(&["workspace", "set", "--help"]).code(0).out.clone();
+    assert!(
+        told.starts_with("sbconsole workspace set\n  Change a workspace"),
+        "{told}"
+    );
+    for part in [
+        "\nUsage\n  sbconsole workspace set <workspace> <what> <value> [options]\n",
+        "\nExample\n  sbconsole workspace set north alert-lost-after 10\n",
+        "  --host, --as, --json, --yes, --utc. See `sbconsole --help`.\n",
+    ] {
+        assert!(told.contains(part), "{part}\n{told}");
+    }
+    let whole = s.run(&["--help"]).code(0).out.clone();
+    assert!(whole.contains("\nCommands\n  workers "), "{whole}");
+    assert!(
+        whole.contains("\n  -y, --yes      Skip confirmation questions"),
+        "{whole}"
+    );
+    let branch = s.run(&["workspace"]).code(2);
+    assert!(
+        branch.out.is_empty() && branch.err.contains("\n  create   Create "),
+        "{}",
+        branch.err
+    );
 }

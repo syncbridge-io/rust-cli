@@ -39,6 +39,15 @@ impl Keep {
         })
     }
 
+    /// In a folder of its own, its secrets in a file: for tests
+    pub fn at(program: &'static str, dir: PathBuf) -> Self {
+        Self {
+            program,
+            dir,
+            file_alone: true,
+        }
+    }
+
     pub fn put(&self, secret: &Secret, value: &str) -> Result<Store> {
         if !self.file_alone && self.keep_in_keychain(secret, value) {
             return Ok(Store::Keychain);
@@ -121,16 +130,50 @@ impl Keep {
     /// Written beside it and put in its place: never half a file, and never
     /// one another user could read
     pub fn write(&self, name: &str, value: &impl Serialize) -> Result<()> {
+        let text = serde_json::to_vec_pretty(value);
+        let text = text.map_err(|e| Failure::failed(format!("{name}: {e}")))?;
+        self.write_text(name, &text)
+    }
+
+    /// The lines of a file, none where it cannot be read
+    pub fn lines(&self, name: &str) -> Vec<String> {
+        let text = fs::read(self.dir.join(name)).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        text.lines().map(str::to_owned).collect()
+    }
+
+    pub fn put_lines(&self, name: &str, lines: &[String]) -> Result<()> {
+        self.write_text(name, (lines.join("\n") + "\n").as_bytes())
+    }
+
+    /// At the end of a file, in one go: what others add meanwhile stays whole
+    pub fn add_line(&self, name: &str, line: &str) -> std::io::Result<()> {
+        make_folder(&self.dir)?;
+        let mut options = fs::OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(self.dir.join(name))?;
+        file.write_all(format!("{line}\n").as_bytes())
+    }
+
+    pub fn remove(&self, name: &str) -> std::io::Result<()> {
+        match fs::remove_file(self.dir.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            done => done,
+        }
+    }
+
+    fn write_text(&self, name: &str, text: &[u8]) -> Result<()> {
         let dir = &self.dir;
         let file = dir.join(name);
         let failed = |e: std::io::Error| Failure::failed(format!("{}: {e}", file.display()));
         make_folder(dir).map_err(failed)?;
         let beside = dir.join(format!(".{name}.{}", std::process::id()));
         let _ = fs::remove_file(&beside);
-        let text = serde_json::to_vec_pretty(value).map_err(|e| failed(e.into()))?;
         let written = own_file(&beside)
             .and_then(|mut f| {
-                f.write_all(&text)?;
+                f.write_all(text)?;
                 f.sync_all()
             })
             .and_then(|()| fs::rename(&beside, &file));

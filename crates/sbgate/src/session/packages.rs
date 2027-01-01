@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use ureq::http::Method;
 
 use super::manage::{PACKAGES, path_of};
-use super::prompt::{Find, Policy};
+use super::prompt::{Find, Policy, typed};
 use super::{Session, short};
 use sbcommon::api::{Api, Does, INSTALL_TIME, list_of};
 use sbcommon::error::{Exit, Failure, Result};
@@ -45,8 +45,17 @@ impl Session {
         all.into_iter()
             .find(|p| text(p, "name") == name)
             .ok_or_else(|| {
+                /* As an app or a component is called where it is used */
+                let within = if name.contains('/') {
+                    String::new()
+                } else {
+                    format!(
+                        ". An app or a component is told by its address: `package contents {}` finds it",
+                        typed(name)
+                    )
+                };
                 Failure::failed(format!(
-                    "No package \"{name}\" is installed (`package list` tells them)"
+                    "No package \"{name}\" is installed (`package list` tells them){within}"
                 ))
             })
     }
@@ -182,17 +191,30 @@ impl Session {
             query.push(("search", words));
         }
         let of = |value: Option<&'static str>| value.map(str::to_owned);
+        if find.skip > 0 {
+            query.push(("offset", find.skip.to_string()));
+        }
         let given = [
             ("kind", of(find.kind.map(|k| k.name()))),
-            ("categories", find.category.clone()),
-            ("sectors", find.sector.clone()),
-            ("publishers", find.publisher.clone()),
-            ("pricings", of(find.pricing.map(|p| p.name()))),
             ("minRating", find.min_rating.map(|r| r.to_string())),
             ("own", find.own.then(|| "true".to_owned())),
             ("order", of(find.order.map(|o| o.name()))),
         ];
         query.extend(given.into_iter().filter_map(|(n, v)| Some((n, v?))));
+        let pricings: Vec<_> = find.pricing.iter().map(|p| p.name().to_owned()).collect();
+        for (name, values) in [
+            ("categories", &find.category),
+            ("sectors", &find.sector),
+            ("publishers", &find.publisher),
+            ("pricings", &pricings),
+            ("interfaces", &find.interface),
+        ] {
+            /* A comma would part it in two */
+            query.extend(values.iter().map(|v| match v.contains(',') {
+                true => (name, format!("\"{v}\"")),
+                false => (name, v.clone()),
+            }));
+        }
         let answer = self
             .api
             .call(Does::Read, Method::GET, MARKET, &query, None)?;
@@ -229,11 +251,17 @@ impl Session {
             &["PACKAGE", "VERSION", "KIND", "NAME", "PRICE", "ABOUT"],
             &rows,
         );
-        if let Some(total) = total.filter(|t| *t > found.len() as u64) {
-            out.note(&format!(
-                "{} of {total}: --limit tells more, more words fewer",
-                found.len()
-            ));
+        let skipped = u64::from(find.skip);
+        let last = skipped + found.len() as u64;
+        match total {
+            Some(total) if last < total => out.note(&format!(
+                "{} to {last} of {total}: --skip {last} tells the next, more words fewer",
+                skipped + 1
+            )),
+            Some(total) if skipped > 0 => {
+                out.note(&format!("{} to {last} of {total}", skipped + 1));
+            }
+            _ => {}
         }
         Ok(Exit::Done)
     }

@@ -180,9 +180,9 @@ fn short_name(name: &str) -> Option<String> {
     (!name.is_empty() && name != "localhost").then_some(name)
 }
 
-fn enter(out: &Out, url: &str, stop: fn() -> bool) -> Result<(String, Value)> {
+fn enter(out: &Out, url: &str, asks_who: bool, stop: fn() -> bool) -> Result<(String, Value)> {
     let place = Place::told_by(url)?;
-    let given = place.sign_in(out, stop)?;
+    let given = place.sign_in(out, asks_who, stop)?;
     let console = Api::new(url.to_owned(), Credential::Token(given.access.clone()));
     /* Never without a body: Console takes no such request */
     let body = match machine() {
@@ -240,7 +240,7 @@ fn forget(keep: &Keep, kept: &Kept) -> Result<()> {
 pub fn login(out: &Out, url: Option<&str>) -> Result<Arc<SignedIn>> {
     let url = console_address(url.unwrap_or(CONSOLE))?;
     let keep = Keep::open("sbgate")?;
-    let (token, made) = enter(out, &url, never)?;
+    let (token, made) = enter(out, &url, false, never)?;
     let state = State::of(&made, Timestamp::now())?;
     let kept = put(&keep, &url, &token, &made)?;
     greet(out, &keep, &kept, &state);
@@ -440,7 +440,8 @@ impl SignedIn {
     /// A new one, made from the prompt
     pub fn login(&self, out: &Out, stop: fn() -> bool) -> Result<()> {
         let url = self.inner().kept.url.clone();
-        let (token, made) = enter(out, &url, stop)?;
+        out.note("Your password is asked for there. Another user may sign in: change the name");
+        let (token, made) = enter(out, &url, true, stop)?;
         let state = State::of(&made, Timestamp::now())?;
         let kept = put(&self.keep, &url, &token, &made)?;
         greet(out, &self.keep, &kept, &state);
@@ -581,7 +582,7 @@ impl SignedIn {
                 );
                 let url = self.inner().kept.url.clone();
                 let place = Place::told_by(&url)?;
-                let given = place.sign_in(out, stop)?;
+                let given = place.sign_in(out, false, stop)?;
                 let told = ask(Some(&given.access));
                 place.revoke(&given);
                 told?

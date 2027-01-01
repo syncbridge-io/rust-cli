@@ -15,19 +15,21 @@ use serde_json::{Map, Value, json};
 use unicode_width::UnicodeWidthStr;
 
 use super::Session;
-use super::screen::warning_of;
+use super::footer::{legend, rule, shortened};
 use super::socket::News;
 use super::terminal::{self, Whole};
 use crate::signin::Notice;
 use sbcommon::error::{Exit, Failure, Result};
 use sbcommon::look::{self, Look, Row};
-use sbcommon::output::{Out, clean, size as size_of, text};
+use sbcommon::output::{Out, clean, one_text, size as size_of, text};
 use sbcommon::pace::paced;
 use sbcommon::workers::{name_of, state_told};
 
 /// The least time between two readings of the whole
 const REST: Duration = Duration::from_secs(1);
 const TITLES: usize = 22;
+/// Between what a row tells and its keys
+const GAP: usize = 3;
 const CHART: usize = 40;
 const CELL: usize = 40;
 
@@ -114,15 +116,6 @@ pub fn pressed(session: &Session) -> io::Result<Pressed> {
     Ok(Pressed::Key(key))
 }
 
-/// The last line: what the keys do, or that the sign-in is about to end
-pub fn foot(session: &Session, keys: String) -> Row {
-    let notice = session.console.as_ref().and_then(|c| c.notice());
-    match notice.map(warning_of) {
-        Some((what, then)) => Row::of(format!("{what}. {then}"), Look::Warning),
-        None => Row::of(keys, Look::Dim),
-    }
-}
-
 impl Screen {
     pub fn take() -> io::Result<Self> {
         let whole = terminal::lend();
@@ -161,6 +154,7 @@ fn follow(session: &Session, worker: &Value, id: &str) -> Result<()> {
     let mut tried_at = read_at;
     let mut trouble: Option<String> = None;
     let mut painted: Option<Instant> = None;
+    let mut around = (vec![], vec![]);
     loop {
         loop {
             match news.try_recv() {
@@ -191,38 +185,37 @@ fn follow(session: &Session, worker: &Value, id: &str) -> Result<()> {
         tab = tab.min(tabs.len().saturating_sub(1));
         let (width, height) = size().map_err(failed)?;
         let (width, height) = (width as usize, height as usize);
-        let room = height.saturating_sub(3).max(1);
-        if painted.is_none_or(|p| p.elapsed() >= REST) {
+        /* What it tells beside the keys is as it is now */
+        let state = match (session.live.worker(id), &trouble) {
+            _ if !session.live.connected() => "not connected: as it was last".into(),
+            (None, _) => "removed: as it was last".into(),
+            (_, Some(why)) => format!("not read, as it was last: {why}"),
+            (Some(now), None) => state_told(&now),
+        };
+        let state = Row::of(format!("● {state}"), look_of_state(&state));
+        let titles: Vec<String> = tabs.iter().map(|t| title_of(t)).collect();
+        let name = name_of(worker);
+        let head = |keys: &[_]| head(&name, state.clone(), &titles, tab, keys, (width, height));
+        let told = (head(&[]), session.foot(width, height));
+        let room = height.saturating_sub(told.0.len() + told.1.len()).max(1);
+        if around != told || painted.is_none_or(|p| p.elapsed() >= REST) {
             let rows = tabs
                 .get(tab)
                 .map(|t| draw(t, &all, &session.out, read_at.elapsed()))
                 .unwrap_or_default();
             top = top.min(rows.len().saturating_sub(room));
-            let state = match (session.live.worker(id), &trouble) {
-                _ if !session.live.connected() => "not connected: as it was last".into(),
-                (None, _) => "removed: as it was last".into(),
-                (_, Some(why)) => format!("not read, as it was last: {why}"),
-                (Some(now), None) => state_told(&now),
-            };
-            let mut page = vec![head(&name_of(worker), &tabs, tab, &state), Row::default()];
+            let scroll = scroll(top, room, rows.len());
+            let mut keys = vec![];
+            if tabs.len() > 1 {
+                keys.push(("Tab", "next"));
+            }
+            keys.extend(scroll.as_deref().map(|s| ("↑↓", s)));
+            keys.push(("q", "close"));
+            let mut page = head(&keys);
             page.extend(rows.iter().skip(top).take(room).cloned());
-            page.resize(height.saturating_sub(1).max(2), Row::default());
-            let more = if rows.len() > room {
-                format!(
-                    "   ↑↓ scroll ({}-{} of {})",
-                    top + 1,
-                    (top + room).min(rows.len()),
-                    rows.len()
-                )
-            } else {
-                String::new()
-            };
-            let next = if tabs.len() > 1 {
-                "   Tab next dashboard"
-            } else {
-                ""
-            };
-            page.push(foot(session, format!("q closes{next}{more}")));
+            page.resize(height.saturating_sub(told.1.len()), Row::default());
+            page.extend(told.1.iter().cloned());
+            around = told;
             paint(&page, width, height).map_err(failed)?;
             painted = Some(Instant::now());
         }
@@ -243,37 +236,115 @@ fn follow(session: &Session, worker: &Value, id: &str) -> Result<()> {
                 let count = tabs.len().max(1);
                 (tab, top) = ((tab + count - 1) % count, 0);
             }
-            KeyCode::Down => top += 1,
-            KeyCode::Up => top = top.saturating_sub(1),
-            KeyCode::PageDown | KeyCode::Char(' ') => top += room,
-            KeyCode::PageUp => top = top.saturating_sub(room),
-            KeyCode::Home => top = 0,
-            KeyCode::End => top = usize::MAX - room,
-            _ => {}
+            code => top = moved(top, room, code),
         }
     }
     drop(screen);
     Ok(())
 }
 
-fn head(worker: &str, tabs: &[&Value], tab: usize, state: &str) -> Row {
-    let mut row = Row::of(worker, Look::Head).and("  ", Look::Plain);
-    for (i, t) in tabs.iter().enumerate() {
-        let look = if i == tab { Look::Info } else { Look::Dim };
-        /* Marked in words too, where there is more than one */
-        let title = if i == tab && tabs.len() > 1 {
-            format!("[{}]", title_of(t))
-        } else {
-            title_of(t)
-        };
-        row = row.and(title, look).and("  ", Look::Plain);
+/// Where a key takes one. Past the end is no further than it: whoever draws
+/// sees to that
+pub fn moved(top: usize, room: usize, key: KeyCode) -> usize {
+    match key {
+        KeyCode::Down => top + 1,
+        KeyCode::Up => top.saturating_sub(1),
+        KeyCode::PageDown | KeyCode::Char(' ') => top + room,
+        KeyCode::PageUp => top.saturating_sub(room),
+        KeyCode::Home => 0,
+        KeyCode::End => usize::MAX - room,
+        _ => top,
     }
-    /* Not a state: not connected, or not read */
-    let look = match Look::of_state(state) {
+}
+
+/// Where more is than there is room for
+pub fn scroll(top: usize, room: usize, rows: usize) -> Option<String> {
+    let last = (top + room).min(rows);
+    (rows > room).then(|| format!("{}-{last} of {rows}", top + 1))
+}
+
+/// Over what takes the whole screen: whose it is and how that is, its pages in a
+/// row of their own, and a line as over the footer. The keys are at the end of
+/// the last row, the most needed one last
+pub fn head(
+    name: &str,
+    state: Row,
+    titles: &[String],
+    at: usize,
+    keys: &[(&str, &str)],
+    (width, height): (usize, usize),
+) -> Vec<Row> {
+    let room = width.saturating_sub(1);
+    let whose = |room: usize| {
+        /* A long name leaves the state its place, a long state the name half */
+        let left = room.saturating_sub(state.plain().width() + 3).max(room / 2);
+        let name = shortened(Row::of(name, Look::Head), left);
+        shortened(name.and("   ", Look::Plain).with(state.clone()), room)
+    };
+    let mut rows = if titles.is_empty() {
+        vec![with_keys(whose, keys, room)]
+    } else {
+        let pages = |room| pages(titles, at, room);
+        vec![whose(room), with_keys(pages, keys, room)]
+    };
+    rows.extend(rule(width, height));
+    rows
+}
+
+/// What a row tells, and the keys at its end: where they do not fit the last
+/// one alone stays, for which the rest is cut
+fn with_keys(row: impl Fn(usize) -> Row, keys: &[(&str, &str)], room: usize) -> Row {
+    let mut keys = keys.to_vec();
+    loop {
+        let told = legend(&keys);
+        let wide = told.plain().width();
+        let whole = row(room);
+        let left = room.saturating_sub(whole.plain().width() + wide);
+        if wide == 0 {
+            return whole;
+        }
+        if left >= GAP {
+            return whole.and(" ".repeat(left), Look::Plain).with(told);
+        }
+        if keys.len() > 1 {
+            keys.remove(keys.len() - 2);
+            continue;
+        }
+        let cut = row(room.saturating_sub(wide + GAP));
+        let left = room.saturating_sub(cut.plain().width() + wide);
+        return shortened(cut.and(" ".repeat(left), Look::Plain).with(told), room);
+    }
+}
+
+/// The one that is shown is always in it: those before it give way
+fn pages(titles: &[String], at: usize, room: usize) -> Row {
+    let from = |first: usize| {
+        let mut row = Row::of(if first > 0 { "... " } else { "" }, Look::Dim);
+        for (i, title) in titles.iter().enumerate().skip(first) {
+            /* Marked in words too, where there is more than one */
+            row = match i == at {
+                true if titles.len() > 1 => row.and(format!("[{title}]"), Look::Info),
+                true => row.and(title, Look::Info),
+                false => row.and(format!(" {title} "), Look::Dim),
+            };
+            row = row.and(" ", Look::Plain);
+        }
+        row.trimmed()
+    };
+    let is_seen = |first: &usize| {
+        let after: usize = titles[at + 1..].iter().map(|t| t.width() + 3).sum();
+        from(*first).plain().width().saturating_sub(after) + 3 <= room
+    };
+    let first = (0..at).find(is_seen).unwrap_or(at);
+    shortened(from(first), room)
+}
+
+/// Yellow where it is not a state: not connected, or not read
+fn look_of_state(state: &str) -> Look {
+    match Look::of_state(state) {
         Look::Plain => Look::Warning,
         look => look,
-    };
-    row.and(state, look)
+    }
 }
 
 pub fn paint(page: &[Row], width: usize, height: usize) -> io::Result<()> {
@@ -740,21 +811,6 @@ fn title_or_field(column: &Value) -> String {
     }
 }
 
-/// A text, or one by language: English, else the first
-pub fn one_text(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        Value::Object(by) => by
-            .get("en")
-            .or_else(|| by.values().next())
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        _ => String::new(),
-    }
-}
-
 fn said(list: &Value) -> Vec<String> {
     list.as_array()
         .into_iter()
@@ -829,6 +885,57 @@ mod tests {
         utc: true,
         yes: false,
     };
+
+    #[test]
+    fn has_its_keys_beside_its_pages() {
+        let keys = [("Tab", "next"), ("↑↓", "1-9 of 40"), ("q", "close")];
+        let told = |titles: &[&str], width| {
+            let titles: Vec<String> = titles.iter().map(ToString::to_string).collect();
+            let state = Row::of("● started", Look::Ok);
+            let rows = head("hl7-router", state, &titles, 0, &keys, (width, 8));
+            rows.last().map(Row::plain).unwrap_or_default()
+        };
+        let two = ["Overview", "Beds"];
+        assert_eq!(
+            told(&two, 61),
+            "[Overview]  Beds        Tab: next   ↑↓: 1-9 of 40   q: close"
+        );
+        /* The least needed goes first, and the way out stays */
+        assert_eq!(told(&two, 41), "[Overview]  Beds    Tab: next   q: close");
+        assert_eq!(told(&two, 31), "[Overview]  Beds      q: close");
+        assert_eq!(told(&two, 21), "[Overv...   q: close");
+        assert_eq!(told(&[], 41), "hl7-router   ● started          q: close");
+    }
+
+    #[test]
+    fn tells_whose_it_is_over_its_pages() {
+        let told = |name: &str, state: &str, titles: &[&str], at, width, height| {
+            let titles: Vec<String> = titles.iter().map(ToString::to_string).collect();
+            let state = Row::of(format!("● {state}"), Look::Ok);
+            let rows = head(name, state, &titles, at, &[], (width, height));
+            rows.iter().map(Row::plain).collect::<Vec<_>>()
+        };
+        let edge = "─".repeat(39);
+        assert_eq!(
+            told("hl7-router", "started", &["Overview", "Beds"], 0, 40, 24),
+            ["hl7-router   ● started", "[Overview]  Beds", edge.as_str()]
+        );
+        /* No mark on the only one, and no line in a low terminal */
+        let one = told("hl7-router", "started", &["Overview"], 0, 40, 8);
+        assert_eq!(one, ["hl7-router   ● started", "Overview"]);
+        /* The state and the page that is shown stay in a narrow one */
+        let narrow = told(
+            "a-listener-of-many-beds",
+            "started",
+            &["Overview", "Beds", "Alarms"],
+            2,
+            24,
+            8,
+        );
+        assert_eq!(narrow, ["a-listen...   ● started", "...  Beds  [Alarms]"]);
+        let long = told("hl7-router", "failed: the port is in use", &[], 0, 24, 8);
+        assert_eq!(long, ["hl7-router   ● faile..."]);
+    }
 
     fn drawn(widgets: Value, data: Value) -> String {
         let tab = json!({ "widgets": widgets, "sections": [{ "id": "s", "title": "Queue" }] });

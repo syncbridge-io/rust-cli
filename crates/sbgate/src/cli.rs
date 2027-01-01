@@ -1,17 +1,17 @@
 use clap::{Parser, Subcommand};
 
 use sbcommon::args::Answer;
+use sbcommon::narrow::HostsLike;
 
 const AFTER: &str = "\
-The commands are typed once connected: \"help\" lists them. With --stdin they are
-read from standard input, one a line.
+Exit codes: 0 done, 1 refused or failed, 2 wrong usage, 3 SyncBridge or Console could not be
+reached, 4 not signed in, 5 no permission, 6 unknown whether the change was made. When several
+commands were run, the highest code is returned.";
 
-Exit codes: 0 done, 1 refused or failed, 2 wrong use, 3 the engine not reached,
-4 not signed in, 5 the user has not the permission, 6 not known whether
-the change was made. Of many commands, the worst of theirs.";
-
-/// Manages a SyncBridge, live - this machine's, or a host of Console's: its
-/// workers, their logs and dashboards, its packages and settings
+/// Manage a SyncBridge host live from the terminal
+///
+/// Connects to SyncBridge on this machine, or with --host to a host in Console, and opens a prompt.
+/// Type `help` there to see the commands.
 #[derive(Parser)]
 #[command(
     version,
@@ -21,15 +21,14 @@ the change was made. Of many commands, the worst of theirs.";
     args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
-    /// The engine's address, on this machine; or a host of Console's, by its
-    /// name, workspace/name, or the beginning of its id
+    /// Host in Console (name, workspace/name or ID), or the local address of SyncBridge
     #[arg(long, value_name = "HOST", default_value = "localhost:5001")]
     pub host: String,
-    /// Who signs in to this machine's engine (asked for, if not told)
+    /// Username for SyncBridge on this machine. You are asked if you leave it out
     #[arg(long, value_name = "NAME")]
     pub user: Option<String>,
-    /// Reads the commands from standard input; for this machine's engine, the
-    /// password from its first line
+    /// Read commands from standard input, one per line. For SyncBridge on this machine, the first
+    /// line is the password
     #[arg(long)]
     pub stdin: bool,
 
@@ -42,22 +41,23 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Signs in to Console, in the browser. It ends after a time without use, and
-    /// after its longest time always: Console tells both
+    /// Sign in to Console in your browser
+    ///
+    /// Afterwards you can connect to a host with `sbgate --host <host>`.
     Login {
-        /// Console's API, if it is not SyncBridge's own
+        /// API address, for a Console other than SyncBridge's own
         #[arg(long, value_name = "ADDRESS")]
         url: Option<String>,
     },
-    /// Ends the sign-in to Console
+    /// Sign out of Console
     Logout,
-    /// The hosts Console gives you
+    /// List the hosts you can connect to through Console
     #[command(arg_required_else_help = true)]
     Host {
         #[command(subcommand)]
         action: HostAction,
     },
-    /// Installs the newest sbgate in this one's place
+    /// Update sbgate to the newest version
     Upgrade {
         /// Asks alone what the newest is, and keeps it: sbgate starts it itself
         #[arg(long, hide = true)]
@@ -67,8 +67,13 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum HostAction {
-    /// Their ids, names and states
-    List,
+    /// List hosts with their state and version
+    #[command(after_help = "Examples:\n\
+                      # Find the hosts with a problem\n\
+                      sbgate host list --state problem --state lost\n\
+                      # Search the hosts that have a tag\n\
+                      sbgate host list lab --tag north")]
+    List(HostsLike),
 }
 
 #[cfg(test)]
@@ -88,5 +93,14 @@ mod tests {
         assert_eq!(cli.host, "localhost:5001");
         assert!(cli.user.is_none() && !cli.stdin && !cli.answer.json);
         assert!(cli.command.is_none());
+    }
+
+    /// Each is read alone, in a list or on a page of its own
+    #[test]
+    fn tells_what_each_is_about() {
+        let unclear = sbcommon::help::unclear(&Cli::command());
+        assert!(unclear.is_empty(), "{}", unclear.join("\n"));
+        let wrong = sbcommon::help::wrong_examples(&Cli::command());
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

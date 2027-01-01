@@ -7,9 +7,9 @@ use serde_json::Value;
 
 use super::{Context, Host};
 use crate::cli::LogAction;
-use sbcommon::args::LogPick;
+use sbcommon::args::{LogPick, LogSpan};
 use sbcommon::error::{Exit, Result};
-use sbcommon::logs::{line_of, start_of};
+use sbcommon::logs::{end_of, line_of, order_of, start_of};
 use sbcommon::output::{Out, text};
 use sbcommon::pace::sleep;
 
@@ -19,12 +19,13 @@ const PAGE: usize = 1000;
 const REMEMBERED: usize = 5000;
 
 pub fn run(ctx: &Context, action: &LogAction) -> Result<Exit> {
-    let (args, follow) = match action {
-        LogAction::Show(args) => (args, false),
-        LogAction::Follow(args) => (args, true),
+    let (args, span, follow) = match action {
+        LogAction::Show(show) => (&show.of, show.span.clone(), false),
+        LogAction::Live(args) => (args, LogSpan::default(), true),
     };
     let pick = &args.pick;
     let start = start_of(pick)?;
+    let end = end_of(&span)?;
     let host = ctx.host()?;
     let worker = super::workers::find_on(&host, &args.worker)?;
     let path = super::workers::path_of(&host, &worker, "/logs");
@@ -33,10 +34,17 @@ pub fn run(ctx: &Context, action: &LogAction) -> Result<Exit> {
         host: &host,
         path,
         pick,
+        end,
         shown: Shown::default(),
         last: None,
     };
-    log.latest(start.as_deref(), pick.lines as usize)?;
+    let lines = pick.lines as usize;
+    if span.first {
+        let records = log.ask(start.as_deref(), order_of(&span), lines)?;
+        log.show(&records);
+    } else {
+        log.latest(start.as_deref(), lines)?;
+    }
     if follow {
         log.follow(start.as_deref())?;
     }
@@ -48,6 +56,8 @@ struct Log<'a> {
     host: &'a Host,
     path: String,
     pick: &'a LogPick,
+    /// `--until`
+    end: Option<String>,
     shown: Shown,
     /// The time of the last record shown
     last: Option<String>,
@@ -58,6 +68,9 @@ impl Log<'_> {
         let mut query = vec![("order", order.to_owned()), ("limit", limit.to_string())];
         if let Some(start) = start {
             query.push(("start", start.to_owned()));
+        }
+        if let Some(end) = &self.end {
+            query.push(("end", end.clone()));
         }
         if let Some(level) = self.pick.level.and_then(|l| l.to_possible_value()) {
             query.push(("level", level.get_name().to_owned()));

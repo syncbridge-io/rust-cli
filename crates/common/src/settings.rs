@@ -8,6 +8,7 @@ use crate::api::{Api, Does};
 use crate::args::SettingAction;
 use crate::error::{Exit, Failure, Result};
 use crate::files::path_of;
+use crate::narrow::SettingsLike;
 use crate::output::{Out, short, size, text};
 use crate::secrets::read_secret;
 
@@ -85,7 +86,7 @@ pub struct Settings<'a> {
 impl Settings<'_> {
     pub fn run(&self, action: SettingAction) -> Result<Exit> {
         match action {
-            SettingAction::List => self.settings(),
+            SettingAction::List(like) => self.settings(&like),
             SettingAction::Show { key } => self.show_setting(&key),
             SettingAction::Set { key, value, file } => {
                 self.set_setting(&key, value.as_deref(), file.as_deref())
@@ -97,8 +98,8 @@ impl Settings<'_> {
         }
     }
 
-    fn settings(&self) -> Result<Exit> {
-        let all = (self.all)()?;
+    fn settings(&self, like: &SettingsLike) -> Result<Exit> {
+        let all = like.of(self.out, (self.all)()?);
         if self.out.json {
             self.out.json(&Value::Array(all));
             return Ok(Exit::Done);
@@ -118,7 +119,9 @@ impl Settings<'_> {
                 vec![text(s, "key"), value, from(s), text(s, "label")]
             })
             .collect();
-        self.out.table(&["KEY", "VALUE", "FROM", "WHAT"], &rows);
+        if !rows.is_empty() {
+            self.out.table(&["KEY", "VALUE", "FROM", "WHAT"], &rows);
+        }
         Ok(Exit::Done)
     }
 

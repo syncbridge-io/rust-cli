@@ -203,7 +203,7 @@ impl Session {
             self.wait_for(move |api| api.upload(&to, &path, "application/gzip", interrupted))?
         else {
             self.out
-                .note("Not waited for any longer, it goes on. See `version list`");
+                .note("Not waited for any longer, it goes on. See `system version list`");
             return Ok(Exit::Done);
         };
         self.versions(|v| v.taken(job, &called, no_wait))

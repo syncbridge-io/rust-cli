@@ -44,9 +44,17 @@ type Reply = Box<dyn FnOnce(Result<Value>) + Send>;
 
 enum Order {
     Ask(String, Vec<Value>, Reply),
-    /// Signed in anew: to be tried again now
+    /// Signed in anew: to be opened now, one that is open too. It is whose it
+    /// was opened by
     Open,
     End,
+}
+
+/// Why a link is served no more
+enum Left {
+    Ended,
+    Lost(String),
+    Anew,
 }
 
 /// Asks over the socket. Cheap to copy
@@ -123,20 +131,28 @@ fn late() -> Failure {
 
 fn keep(api: &Api, first: Link, orders: &Receiver<Order>, news: &dyn Fn(News)) {
     let mut link = Some(first);
-    let mut tries = 0;
+    let (mut tries, mut anew) = (0, false);
     loop {
         if let Some(open) = link.take() {
-            match open.serve(orders, news) {
-                None => return,
-                Some(why) => news(News::Lost(why)),
-            }
+            anew = match open.serve(orders, news) {
+                Left::Ended => return,
+                Left::Lost(why) => {
+                    news(News::Lost(why));
+                    false
+                }
+                Left::Anew => true,
+            };
             tries = 0;
         }
-        let wait = TRIES[tries.min(TRIES.len() - 1)];
-        tries += 1;
-        let until = Instant::now() + paced(Duration::from_secs(wait));
-        if refuse_until(Some(until), orders, &not_connected()) == Waited::End {
-            return;
+        /* At once after a sign-in: nothing was lost */
+        let at_once = std::mem::take(&mut anew);
+        if !at_once {
+            let wait = TRIES[tries.min(TRIES.len() - 1)];
+            tries += 1;
+            let until = Instant::now() + paced(Duration::from_secs(wait));
+            if refuse_until(Some(until), orders, &not_connected()) == Waited::End {
+                return;
+            }
         }
         match open_anew(api) {
             Ok(open) => {
@@ -155,6 +171,7 @@ fn keep(api: &Api, first: Link, orders: &Receiver<Order>, news: &dyn Fn(News)) {
                 }
                 tries = 0;
             }
+            Err(e) if at_once => news(News::Lost(e.message)),
             Err(_) => {}
         }
     }
@@ -316,8 +333,8 @@ impl Link {
         Ok(Self { ws, silence })
     }
 
-    /// Until it is told to end (none), or is lost (why)
-    fn serve(mut self, orders: &Receiver<Order>, news: &dyn Fn(News)) -> Option<String> {
+    /// Until it is told to end, or to be opened anew, or is lost
+    fn serve(mut self, orders: &Receiver<Order>, news: &dyn Fn(News)) -> Left {
         let mut asked: HashMap<u64, (Instant, Reply)> = HashMap::new();
         let mut next = 0;
         let mut heard = Instant::now();
@@ -333,15 +350,16 @@ impl Link {
                             .send(Message::text(format!("42{next}{}", Value::Array(call))));
                         next += 1;
                         if let Err(e) = sent {
-                            break 'on lost_by(&e);
+                            break 'on Left::Lost(lost_by(&e));
                         }
                     }
-                    /* It is open */
-                    Ok(Order::Open) => {}
+                    Ok(Order::Open) => {
+                        self.close();
+                        break 'on Left::Anew;
+                    }
                     Ok(Order::End) | Err(TryRecvError::Disconnected) => {
-                        let _ = self.ws.send(Message::text("41"));
-                        let _ = self.ws.close(None);
-                        return None;
+                        self.close();
+                        return Left::Ended;
                     }
                     Err(TryRecvError::Empty) => break,
                 }
@@ -352,7 +370,7 @@ impl Link {
                     match heed(text.as_str()) {
                         Heard::Ping => {
                             if let Err(e) = self.ws.send(Message::text("3")) {
-                                break lost_by(&e);
+                                break Left::Lost(lost_by(&e));
                             }
                         }
                         Heard::Event(name, body) => news(News::Event(name, body)),
@@ -361,7 +379,7 @@ impl Link {
                                 reply(answer);
                             }
                         }
-                        Heard::End => break "the host closed it".into(),
+                        Heard::End => break Left::Lost("the host closed it".into()),
                         Heard::Other => {}
                     }
                 }
@@ -373,13 +391,13 @@ impl Link {
                     ) =>
                 {
                     if heard.elapsed() > self.silence {
-                        break "nothing is heard from it".into();
+                        break Left::Lost("nothing is heard from it".into());
                     }
                 }
                 Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                    break "the host closed it".into();
+                    break Left::Lost("the host closed it".into());
                 }
-                Err(e) => break lost_by(&e),
+                Err(e) => break Left::Lost(lost_by(&e)),
             }
             let over: Vec<u64> = asked
                 .iter()
@@ -395,7 +413,12 @@ impl Link {
         for (_, (_, reply)) in asked {
             reply(Err(not_connected()));
         }
-        Some(why)
+        why
+    }
+
+    fn close(&mut self) {
+        let _ = self.ws.send(Message::text("41"));
+        let _ = self.ws.close(None);
     }
 }
 

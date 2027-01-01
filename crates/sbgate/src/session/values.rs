@@ -5,14 +5,15 @@ use ureq::http::Method;
 
 use super::manage::path_of;
 use super::prompt::{Of, Other};
-use super::{Session, short};
+use super::{Session, moving, short};
 use sbcommon::api::{Api, Does, encode};
 use sbcommon::args::{SecretAction, VariableAction};
 use sbcommon::error::{Exit, Failure, Result};
+use sbcommon::narrow::ValuesLike;
 use sbcommon::output::text;
 use sbcommon::secrets::{ask_secret, read_secret};
 
-const VALUES: &str = "/settings/values";
+pub const VALUES: &str = "/settings/values";
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -62,7 +63,7 @@ fn users(value: &Value) -> Vec<String> {
 impl Session {
     pub fn variable(&self, action: VariableAction) -> Result<Exit> {
         match action {
-            VariableAction::List => self.list_values(Kind::Variable),
+            VariableAction::List(like) => self.list_values(Kind::Variable, &like),
             VariableAction::Show { name } => {
                 let found = self.value(Kind::Variable, &name)?;
                 if self.out.json {
@@ -79,7 +80,7 @@ impl Session {
 
     pub fn secret(&self, action: SecretAction) -> Result<Exit> {
         match action {
-            SecretAction::List => self.list_values(Kind::Secret),
+            SecretAction::List(like) => self.list_values(Kind::Secret, &like),
             SecretAction::Set { name, file } => {
                 let value = match file {
                     Some(file) => read_secret(&path_of(&file))?,
@@ -94,14 +95,18 @@ impl Session {
         }
     }
 
-    fn list_values(&self, kind: Kind) -> Result<Exit> {
+    fn list_values(&self, kind: Kind, like: &ValuesLike) -> Result<Exit> {
         let values = self.api.get(VALUES)?;
         let out = &self.out;
+        let all: Vec<Value> = each(&values, kind).cloned().collect();
+        let some = !all.is_empty();
+        let all = like.of(out, all, kind.many());
         if out.json {
-            out.json(&values[kind.many()]);
+            out.json(&Value::Array(all));
             return Ok(Exit::Done);
         }
-        let rows: Vec<Vec<String>> = each(&values, kind)
+        let rows: Vec<Vec<String>> = all
+            .iter()
             .map(|v| {
                 let mut row = vec![text(v, "name")];
                 match kind {
@@ -116,23 +121,23 @@ impl Session {
                 row
             })
             .collect();
-        if rows.is_empty() {
+        if !some {
             out.line(&format!("No {}", kind.many()));
-        } else {
+        } else if !rows.is_empty() {
             let second = match kind {
                 Kind::Variable => "VALUE",
                 Kind::Secret => "STATE",
             };
             out.table(&["NAME", second, "KEPT FOR", "CHANGED", "WORKERS"], &rows);
         }
+        if let Some(waits) = moving::waits(&values) {
+            out.note(&waits);
+            return Ok(Exit::Done);
+        }
         match text(&values, "state").as_str() {
             "console" => out.note("Console keeps them: they are changed there"),
             "uploading" => out.note("They are moving to Console: they are changed there"),
             _ => {}
-        }
-        let failed = text(&values, "uploadError");
-        if !failed.is_empty() {
-            out.note(&format!("They did not move to Console: {failed}"));
         }
         Ok(Exit::Done)
     }

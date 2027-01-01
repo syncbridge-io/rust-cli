@@ -11,24 +11,31 @@ use crate::output::clean;
 pub enum Look {
     Plain,
     Head,
+    /// What a list is read by: the names its rows begin with
+    Key,
     Dim,
     Ok,
     Info,
     Warning,
     Error,
+    /// SyncBridge's own, for its logo alone
+    Brand,
 }
 
 impl Look {
-    /// Of the plain eight, which a terminal fits to its ground, light or dark
+    /// Of the plain eight, which a terminal fits to its ground, light or dark;
+    /// but for the logo's
     fn code(self) -> Option<&'static str> {
         match self {
             Self::Plain => None,
             Self::Head => Some("1"),
+            Self::Key => Some("1;36"),
             Self::Dim => Some("90"),
             Self::Ok => Some("32"),
             Self::Info => Some("36"),
             Self::Warning => Some("33"),
             Self::Error => Some("31"),
+            Self::Brand => Some(orange(|name| std::env::var(name).ok())),
         }
     }
 
@@ -63,6 +70,22 @@ impl Look {
     }
 }
 
+/// `#ff7006`, or the nearest the terminal says it has. Windows' own says
+/// nothing, and has them all
+fn orange(told: impl Fn(&str) -> Option<String>) -> &'static str {
+    let is = |name: &str, one: &[&str]| {
+        let told = told(name).unwrap_or_default();
+        one.iter().any(|o| told.contains(o))
+    };
+    if cfg!(windows) || is("COLORTERM", &["truecolor", "24bit"]) {
+        "38;2;255;112;6"
+    } else if is("TERM", &["256"]) {
+        "38;5;202"
+    } else {
+        "33"
+    }
+}
+
 /// A line, in pieces of a look each. What a worker or a host wrote reaches
 /// no terminal as a command to it
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -82,6 +105,12 @@ impl Row {
     /// With the lines it has
     pub fn lines(mut self, text: impl AsRef<str>, look: Look) -> Self {
         self.0.push((clean(text.as_ref()), look));
+        self
+    }
+
+    /// Another after it, on the same line
+    pub fn with(mut self, more: Self) -> Self {
+        self.0.extend(more.0);
         self
     }
 
@@ -143,6 +172,18 @@ pub fn on_stdout() -> bool {
     io::stdout().is_terminal() && wanted()
 }
 
+/// Of the terminal the answer goes to, if to one: a column less, since a full
+/// row goes on in the next in some
+pub fn width() -> Option<usize> {
+    let wide = || {
+        crossterm::terminal::size()
+            .ok()
+            .map(|(wide, _)| wide.into())
+    };
+    let wide: Option<usize> = io::stdout().is_terminal().then(wide).flatten();
+    wide.filter(|w| *w > 1).map(|w| w - 1)
+}
+
 pub fn on_stderr() -> bool {
     io::stderr().is_terminal() && wanted()
 }
@@ -190,6 +231,18 @@ mod tests {
         assert_eq!(Row::of("", Look::Error).shown(true), "");
         let ends = Row::of("a b ", Look::Ok).and("  ", Look::Plain).trimmed();
         assert_eq!(ends, Row::of("a b", Look::Ok));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn has_the_orange_the_terminal_has() {
+        let of = |term: &'static str, color: &'static str| {
+            orange(move |name| Some(if name == "TERM" { term } else { color }.to_owned()))
+        };
+        assert_eq!(of("xterm-256color", "truecolor"), "38;2;255;112;6");
+        assert_eq!(of("xterm-256color", ""), "38;5;202");
+        assert_eq!(of("linux", ""), "33");
+        assert_eq!(orange(|_| None), "33");
     }
 
     #[test]

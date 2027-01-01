@@ -13,7 +13,12 @@ pub fn ask_secret(name: &str, person: bool) -> Result<String> {
             "No one is there to type the secret: --file <file> reads it",
         ));
     }
-    let ask = format!("Value of {}: ", clean(name));
+    ask_hidden(&format!("Value of {name}: "))
+}
+
+/// What is typed is not seen, nor kept
+pub fn ask_hidden(question: &str) -> Result<String> {
+    let ask = clean(question);
     let not_typed = || Failure::failed("Not typed. Nothing was changed");
     if let Some(shows) = shows() {
         return shows.ask(&ask, "", true).ok_or_else(not_typed);

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::error::{Exit, Failure, Result};
 use crate::look::{self, Look, Row, named_state};
-use crate::time;
+use crate::{busy, sheet, time};
 
 /// Who has the terminal, where more is on it than what is told
 pub trait Shows: Send + Sync {
@@ -43,17 +43,7 @@ impl Out {
     }
 
     pub fn row(&self, row: &Row) {
-        write_out(&row.shown(look::on_stdout()));
-    }
-
-    /// The commands' own help
-    pub fn help(&self, help: &clap::builder::StyledStr) {
-        let shown = if look::on_stdout() {
-            help.ansi().to_string()
-        } else {
-            help.to_string()
-        };
-        write_out(shown.trim_end());
+        write_out(&row.shown(is_colored()));
     }
 
     /// How a worker, or another by its name, is now
@@ -219,12 +209,21 @@ pub fn changed() {
     CHANGING.store(false, Ordering::Relaxed);
 }
 
+/// No color goes to a file
+fn is_colored() -> bool {
+    look::on_stdout() && sheet::now().is_none()
+}
+
 /// Whoever reads it may have gone (`| head`): nothing is left to do then,
 /// but for a change
 fn write_out(text: &str) {
+    if let Some(sheet) = sheet::now() {
+        return sheet.put(text);
+    }
     if let Some(shows) = shows() {
         return shows.show(text);
     }
+    let _aside = busy::aside();
     let mut out = io::stdout().lock();
     let written = writeln!(out, "{text}").and_then(|()| out.flush());
     if written.is_err() && !CHANGING.load(Ordering::Relaxed) {
@@ -240,6 +239,7 @@ fn write_beside(text: &str) {
     match shows() {
         Some(shows) => shows.show(text),
         None => {
+            let _aside = busy::aside();
             let _ = writeln!(io::stderr(), "{text}");
         }
     }
@@ -296,6 +296,21 @@ pub fn text(value: &Value, name: &str) -> String {
     match &value[name] {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A text, or one by language: English, else the first
+pub fn one_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Object(by) => by
+            .get("en")
+            .or_else(|| by.values().next())
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
         _ => String::new(),
     }
 }

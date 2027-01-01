@@ -3,24 +3,36 @@ use std::path::Path;
 use serde_json::{Value, json};
 use ureq::http::Method;
 
-use super::{Context, Host};
-use crate::cli::WorkerAction;
+use super::{Context, Host, logs, profiles};
+use crate::cli::{WorkerAction, WorkersAction};
 use sbcommon::api::{Does, encode};
 use sbcommon::args::{Control, Which};
 use sbcommon::error::{Exit, Result};
+use sbcommon::look;
+use sbcommon::narrow::WorkersLike;
 use sbcommon::output::text;
 use sbcommon::profiles::{configuration, issues};
-use sbcommon::workers::{Reach, begin_and_watch, chosen, find, name_of, tell};
+use sbcommon::workers::{Reach, begin_and_watch, chosen, find, name_of, tell, told};
+
+pub fn run_all(ctx: &Context, action: WorkersAction) -> Result<Exit> {
+    match action {
+        WorkersAction::List(like) => list(ctx, &like),
+        WorkersAction::Create { file } => create(ctx, &file),
+        WorkersAction::Start(which) => control(ctx, Control::Start, which),
+        WorkersAction::Stop(which) => control(ctx, Control::Stop, which),
+        WorkersAction::Restart(which) => control(ctx, Control::Restart, which),
+    }
+}
 
 pub fn run(ctx: &Context, action: WorkerAction) -> Result<Exit> {
     match action {
-        WorkerAction::List => list(ctx),
         WorkerAction::Show { worker } => show(ctx, &worker),
-        WorkerAction::Start(which) => control(ctx, Control::Start, which),
-        WorkerAction::Stop(which) => control(ctx, Control::Stop, which),
-        WorkerAction::Restart(which) => control(ctx, Control::Restart, which),
-        WorkerAction::Create { file } => create(ctx, &file),
+        WorkerAction::Start(one) => control(ctx, Control::Start, one.into()),
+        WorkerAction::Stop(one) => control(ctx, Control::Stop, one.into()),
+        WorkerAction::Restart(one) => control(ctx, Control::Restart, one.into()),
         WorkerAction::Delete { worker } => delete(ctx, &worker),
+        WorkerAction::Profile { action } => profiles::run(ctx, action),
+        WorkerAction::Log { action } => logs::run(ctx, &action),
     }
 }
 
@@ -36,26 +48,24 @@ pub fn find_on(host: &Host, said: &str) -> Result<Value> {
     find(&all(host)?, said)
 }
 
-fn list(ctx: &Context) -> Result<Exit> {
+fn list(ctx: &Context, like: &WorkersLike) -> Result<Exit> {
     let out = &ctx.out;
     let workers = all(&ctx.host()?)?;
+    let some = !workers.is_empty();
+    let workers = like.of(out, workers);
     if out.json {
         out.json(&Value::Array(workers));
         return Ok(Exit::Done);
     }
     if workers.is_empty() {
-        out.line("No workers");
+        if !some {
+            out.line("No workers");
+        }
         return Ok(Exit::Done);
     }
-    let rows: Vec<Vec<String>> = workers
-        .iter()
-        .map(|w| {
-            ["id", "displayName", "appUri", "status", "version"]
-                .map(|f| text(w, f))
-                .to_vec()
-        })
-        .collect();
-    out.table(&["ID", "NAME", "APP", "STATE", "VERSION"], &rows);
+    for row in told(&workers, &[], look::width()) {
+        out.row(&row);
+    }
     Ok(Exit::Done)
 }
 
@@ -99,7 +109,7 @@ fn control(ctx: &Context, action: Control, which: Which) -> Result<Exit> {
 
 fn create(ctx: &Context, file: &Path) -> Result<Exit> {
     let out = &ctx.out;
-    let (profile, _) = configuration(file)?;
+    let profile = configuration(file)?.profile;
     let host = ctx.host()?;
     let made = host.api.call(
         Does::Change,

@@ -25,14 +25,13 @@ pub fn show(
         return Ok(Exit::Failed);
     }
     if let Some(file) = save {
-        let shown = file.display();
-        if file.exists() && !confirm(&format!("{shown} is there already. Write over it?"))? {
+        if !write(file, told, confirm)? {
             return Ok(Exit::Failed);
         }
-        let mut whole = serde_json::to_string_pretty(told).unwrap_or_default();
-        whole.push('\n');
-        fs::write(file, whole).map_err(|e| Failure::failed(format!("{shown}: {e}")))?;
-        out.tell(&format!("{name}: configuration written to {shown}"));
+        out.tell(&format!(
+            "{name}: configuration written to {}",
+            file.display()
+        ));
     } else {
         out.json(told);
     }
@@ -42,18 +41,53 @@ pub fn show(
     Ok(Exit::Done)
 }
 
-/// A file's configuration to be put in the place of the one it was made of
-pub fn changed(file: &Path, worker: &str) -> Result<(Map<String, Value>, String)> {
-    let (profile, revision) = configuration(file)?;
-    let revision = revision.ok_or_else(|| {
+/// Asks before it writes over one that is there; whether it was written
+pub fn write(file: &Path, told: &Value, confirm: &dyn Fn(&str) -> Result<bool>) -> Result<bool> {
+    let shown = file.display();
+    if file.exists() && !confirm(&format!("{shown} is there already. Write over it?"))? {
+        return Ok(false);
+    }
+    let mut whole = serde_json::to_string_pretty(told).unwrap_or_default();
+    whole.push('\n');
+    fs::write(file, whole).map_err(|e| Failure::failed(format!("{shown}: {e}")))?;
+    Ok(true)
+}
+
+/// What a file tells to be put in the place of the one it was made of
+pub struct Changed {
+    pub profile: Map<String, Value>,
+    pub revision: String,
+    /// The last change its worker had made of its own rows. An engine alone
+    /// tells it apart: Console has it in the revision
+    pub rows: Option<u64>,
+}
+
+pub fn changed(file: &Path, worker: &str) -> Result<Changed> {
+    let made = configuration(file)?;
+    let revision = made.revision.ok_or_else(|| {
         Failure::usage(format!(
             "{} has no revision, so a change made meanwhile could be lost. Change what \
-             `profile show {}` gives: {{ \"revision\", \"profile\" }}",
+             `worker profile show {}` gives: {{ \"revision\", \"profile\" }}",
             file.display(),
             typed(worker)
         ))
     })?;
-    Ok((profile, revision))
+    Ok(Changed {
+        profile: made.profile,
+        revision,
+        rows: made.rows,
+    })
+}
+
+/// A file that does not tell which of its worker's own rows it has: put in
+/// place, it would take those out unseen
+pub fn without_rows(file: &Path, worker: &str) -> Failure {
+    Failure::failed(format!(
+        "{} does not tell which of the rows its worker added it has, so they could be lost. \
+         Nothing was changed: read it again with `worker profile show {}`",
+        file.display(),
+        typed(worker)
+    ))
 }
 
 /// A name as it is typed again
@@ -68,7 +102,7 @@ fn typed(name: &str) -> String {
 pub fn refused(mut e: Failure, worker: &str) -> Failure {
     if e.code.as_deref() == Some("PROFILE_CHANGED") {
         e.message = format!(
-            "{}. Nothing was changed: read it again with `profile show {}`",
+            "{}. Nothing was changed: read it again with `worker profile show {}`",
             e.message.trim_end_matches('.'),
             typed(worker)
         );
@@ -120,7 +154,14 @@ pub fn issues(out: &Out, issues: &Value) {
 
 /// A file's configuration, and its revision if it tells one: as `profile
 /// show` prints it, or the configuration alone
-pub fn configuration(file: &Path) -> Result<(Map<String, Value>, Option<String>)> {
+/// A configuration as a file has it, with what was told beside it
+pub struct Written {
+    pub profile: Map<String, Value>,
+    pub revision: Option<String>,
+    pub rows: Option<u64>,
+}
+
+pub fn configuration(file: &Path) -> Result<Written> {
     let shown = file.display();
     let data = fs::read(file).map_err(|e| Failure::failed(format!("{shown}: {e}")))?;
     /* Editors on Windows may begin it with a mark */
@@ -130,22 +171,27 @@ pub fn configuration(file: &Path) -> Result<(Map<String, Value>, Option<String>)
     let Value::Object(mut fields) = value else {
         return Err(Failure::failed(format!("{shown} is no configuration")));
     };
-    let (profile, revision) = match fields.remove("profile") {
+    let (profile, revision, rows) = match fields.remove("profile") {
         Some(Value::Object(profile)) if !fields.contains_key("appUri") => {
             let revision = fields
                 .get("revision")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            (profile, revision)
+            let rows = fields.get("workerRows").and_then(Value::as_u64);
+            (profile, revision, rows)
         }
-        _ => (fields, None),
+        _ => (fields, None, None),
     };
     if !profile.get("appUri").is_some_and(Value::is_string) {
         return Err(Failure::failed(format!(
             "{shown} is no configuration: it tells no appUri"
         )));
     }
-    Ok((profile, revision))
+    Ok(Written {
+        profile,
+        revision,
+        rows,
+    })
 }
 
 #[cfg(test)]

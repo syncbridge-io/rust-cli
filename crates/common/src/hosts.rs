@@ -1,9 +1,7 @@
 //! Which of Console's hosts is meant
 use crate::error::{Exit, Failure, Result};
 use crate::files::listed;
-
-/// A part of an id shorter than this is more likely a name mistyped
-const LEAST: usize = 4;
+use crate::ids;
 
 /// A host as one may name it
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,39 +18,33 @@ impl Named {
         format!("{}/{}/{}", self.owner, self.workspace, self.name)
     }
 
-    /// The id's last group. An id begins with the time it was made, so those
-    /// of one day begin alike: this part tells them apart
-    pub fn short_id(&self) -> &str {
-        self.id.rsplit('-').next().unwrap_or_default()
-    }
-
     fn is_named(&self, said: &str) -> bool {
         let same = |a: &str| a.to_lowercase() == said;
         same(&self.name) || same(&format!("{}/{}", self.workspace, self.name)) || same(&self.full())
     }
-
-    fn id_begins(&self, said: &str) -> bool {
-        said.len() >= LEAST
-            && (self.id.to_lowercase().starts_with(said)
-                || self.short_id().to_lowercase().starts_with(said))
-    }
 }
 
-/// By its id, the beginning of it or of its last group, or its name in any of
-/// its three forms: its place among them. Never one of several
+/// By its id, its name in any of its three forms, or the beginning of its id or
+/// of the id's last group: its place among them. Never one of several; a whole
+/// name goes before a part of an id
 pub fn find(hosts: &[Named], said: &str, none: &str) -> Result<usize> {
     let low = said.trim().to_lowercase();
     if let Some(at) = hosts.iter().position(|h| h.id.to_lowercase() == low) {
         return Ok(at);
     }
-    let fits: Vec<usize> = (0..hosts.len())
-        .filter(|&i| hosts[i].is_named(&low) || hosts[i].id_begins(&low))
-        .collect();
+    let those = |fits: &dyn Fn(&Named) -> bool| -> Vec<usize> {
+        (0..hosts.len()).filter(|&i| fits(&hosts[i])).collect()
+    };
+    let mut fits = those(&|h| h.is_named(&low));
+    if fits.is_empty() {
+        fits = those(&|h| ids::begins(&h.id, &low));
+    }
     match fits[..] {
         [at] => Ok(at),
         [] => Err(Failure::new(
             Exit::Failed,
-            none.replace("{}", &format!("\"{said}\"")),
+            none.replace("{}", &format!("\"{said}\""))
+                + &ids::meant(hosts.iter().map(Named::full), &low),
         )),
         _ => Err(Failure::usage(format!(
             "{} hosts fit \"{said}\". Give one of:{}",
@@ -91,13 +83,19 @@ mod tests {
         assert_eq!(at("beef"), Ok(3));
         assert_eq!(at("019b1c2d-0002"), Ok(1));
         assert_eq!(at("3f9b"), Ok(1));
+        assert_eq!(at("bee"), Ok(3));
+        /* A whole name, though another's id is so */
+        assert_eq!(at("3f9a"), Ok(2));
+        assert_eq!(at("3f9a0"), Ok(0));
         /* Too short a part, one in the middle, and a part of a name */
-        for none in ["bee", "0002", "8000", "lab", "", "north/"] {
+        for none in ["be", "0002", "8000", "lab", "", "north/"] {
             assert_eq!(at(none).unwrap_err().0, Exit::Failed, "{none}");
         }
         assert_eq!(at("nope").unwrap_err().1, "no \"nope\"");
-        /* Two of a name; many of a time; one's name that is another's id */
-        for several in ["lab-1", "019b", "3f9a"] {
+        let told = at("rout").unwrap_err().1;
+        assert_eq!(told, "no \"rout\". Did you mean acme/north/Router?");
+        /* Two of a name; many of a time; two ids that begin so */
+        for several in ["lab-1", "019", "3f9"] {
             let (exit, told) = at(several).unwrap_err();
             assert_eq!(exit, Exit::Usage, "{several}");
             assert!(told.contains("acme/north/"), "{told}");

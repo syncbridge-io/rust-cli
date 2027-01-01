@@ -1,12 +1,10 @@
 //! What is changed on an engine beside its workers' states: their
 //! configurations, the packages
-use std::path::Path;
-
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use ureq::http::Method;
 
 use super::Session;
-use super::prompt::{InstallHere, Installed, Own, PackageDo, ProfileDo, Turn, UpdateArgs};
+use super::prompt::{InstallHere, Installed, Own, PackageDo, ProfileDo, Turn, UpdateArgs, typed};
 use sbcommon::api::{Api, Does, encode};
 use sbcommon::args::ProfileAction;
 use sbcommon::error::{Exit, Failure, Result};
@@ -32,10 +30,9 @@ pub fn installed(api: &Api) -> Result<Vec<Installed>> {
 }
 
 impl Session {
-    pub fn create(&self, file: &Path) -> Result<Exit> {
-        let (mut profile, _) = profiles::configuration(&path_of(file))?;
-        /* A new worker is another one than that it was read from */
-        profile.remove("id");
+    /// A worker of a configuration. `begun` from its app alone: it is to be told
+    /// the rest
+    pub fn made(&self, profile: Map<String, Value>, begun: bool) -> Result<Exit> {
         let answer = self.api.call(
             Does::Change,
             Method::POST,
@@ -55,6 +52,14 @@ impl Session {
             text(made, "id")
         ));
         profiles::issues(&self.out, &answer["errors"]);
+        let lacks = answer["errors"].as_array().is_some_and(|e| !e.is_empty());
+        if begun && lacks {
+            let name = typed(&name_of(made));
+            self.out.note(&format!(
+                "It is told the rest in a file: `worker profile show {name} --save <file>`, then \
+                 `worker profile set {name} <file>`"
+            ));
+        }
         Ok(Exit::Done)
     }
 
@@ -116,6 +121,7 @@ impl Session {
             Own::Name => ("displayName", "name"),
             Own::Group => ("group", "group"),
             Own::Description => ("description", "description"),
+            Own::Icon => ("iconUrl", "icon"),
             Own::AppVersion => ("appVersion", "app version"),
         };
         if what == Own::Name && value.trim().is_empty() {
@@ -124,7 +130,10 @@ impl Session {
         let w = self.find(said)?;
         let id = text(&w, "id");
         let mut change = json!({});
-        change[key] = json!(value);
+        change[key] = match what {
+            Own::Icon if value.is_empty() => Value::Null,
+            _ => json!(value),
+        };
         let mut answer = self.api.call(
             Does::Change,
             Method::PATCH,
@@ -147,43 +156,43 @@ impl Session {
         Ok(Exit::Done)
     }
 
-    fn kept(&self, said: &str) -> Result<Exit> {
+    fn backups(&self, said: &str) -> Result<Exit> {
         let path = format!("/worker@{}/profile/kept", self.id_of(said)?);
-        let kept = self.api.list(&path, &[])?;
+        let all = self.api.list(&path, &[])?;
         if self.out.json {
-            self.out.json(&Value::Array(kept));
+            self.out.json(&Value::Array(all));
             return Ok(Exit::Done);
         }
-        if kept.is_empty() {
-            self.out.line("None is kept: it was never carried");
+        if all.is_empty() {
+            self.out.line("It has no backup: one is made when its configuration is carried to a newer version");
             return Ok(Exit::Done);
         }
-        let rows: Vec<_> = kept
+        let rows: Vec<_> = all
             .iter()
             .map(|k| {
                 let time = self.out.time(&k["savedAt"]);
                 vec![text(k, "name"), time, text(k, "writtenWith")]
             })
             .collect();
-        self.out.table(&["KEPT", "SAVED", "APP VERSION"], &rows);
+        self.out.table(&["BACKUP", "SAVED", "APP VERSION"], &rows);
         Ok(Exit::Done)
     }
 
-    fn restore(&self, said: &str, kept: &str) -> Result<Exit> {
+    fn restore(&self, said: &str, backup: &str) -> Result<Exit> {
         let id = self.id_of(said)?;
         let path = format!("/worker@{id}/profile/kept");
         let all = self.api.list(&path, &[])?;
-        if !all.iter().any(|k| text(k, "name") == kept) {
+        if !all.iter().any(|k| text(k, "name") == backup) {
             return Err(Failure::failed(format!(
-                "None kept is \"{kept}\" (`profile kept {said}` tells them)"
+                "No backup is \"{backup}\" (`worker profile backups {said}` tells them)"
             )));
         }
         if !self.confirm(&format!(
-            "Put the configuration {kept} in place of the one {said} has? What was changed since is lost"
+            "Put the backup {backup} in place of the configuration {said} has? What was changed since is lost"
         ))? {
             return Ok(Exit::Failed);
         }
-        let path = format!("{path}/{}/restore", encode(kept));
+        let path = format!("{path}/{}/restore", encode(backup));
         let mut answer = self
             .api
             .call(Does::Change, Method::POST, &path, &[], None)?;
@@ -191,7 +200,9 @@ impl Session {
             self.out.json(&answer["payload"].take());
             return Ok(Exit::Done);
         }
-        self.out.line(&format!("{said}: has {kept} again"));
+        self.out.line(&format!(
+            "{said}: has the configuration of the backup {backup} again"
+        ));
         profiles::issues(&self.out, &answer["errors"]);
         Ok(Exit::Done)
     }
@@ -204,20 +215,19 @@ impl Session {
     pub fn profile(&self, action: ProfileDo) -> Result<Exit> {
         let action = match action {
             ProfileDo::Shared(action) => action,
-            ProfileDo::Kept { worker } => return self.kept(&worker),
-            ProfileDo::Restore { worker, kept } => return self.restore(&worker, &kept),
+            ProfileDo::Backups { worker } => return self.backups(&worker),
+            ProfileDo::Restore { worker, backup } => return self.restore(&worker, &backup),
         };
         match action {
             ProfileAction::Show { worker, save } => {
                 let w = self.find(&worker)?;
-                let id = json!(text(&w, "id"));
-                /* The one answer that tells it with its revision */
-                let told = self.asker.ask("worker/listen", vec![id.clone()]);
-                self.asker.ask_then("worker/unlisten", vec![id], |_| {});
-                let told = told?;
+                let told = self.with_revision(&text(&w, "id"))?;
                 let mut whole = json!({ "profile": told["profile"] });
                 if told["revision"].is_string() {
                     whole["revision"] = told["revision"].clone();
+                }
+                if told["workerRows"]["seq"].is_u64() {
+                    whole["workerRows"] = told["workerRows"]["seq"].clone();
                 }
                 let save = save.as_deref().map(path_of);
                 profiles::show(&self.out, &name_of(&w), &whole, save.as_deref(), &|q| {
@@ -225,17 +235,29 @@ impl Session {
                 })
             }
             ProfileAction::Set { worker, file } => {
-                let (profile, revision) = profiles::changed(&path_of(&file), &worker)?;
+                let file = path_of(&file);
+                let made = profiles::changed(&file, &worker)?;
                 let w = self.find(&worker)?;
                 let id = text(&w, "id");
-                let sent = Value::Object(profile);
+                let mut query = vec![("revision", made.revision)];
+                match made.rows {
+                    Some(rows) => query.push(("workerRows", rows.to_string())),
+                    /* The engine takes it and tells nothing of what was lost */
+                    None => {
+                        let now = self.with_revision(&id)?;
+                        if now["workerRows"]["seq"].as_u64().is_some_and(|n| n > 0) {
+                            return Err(profiles::without_rows(&file, &worker));
+                        }
+                    }
+                }
+                let sent = Value::Object(made.profile);
                 let answer = self
                     .api
                     .call(
                         Does::Change,
                         Method::PUT,
                         &format!("/worker@{}/profile", encode(&id)),
-                        &[("revision", revision)],
+                        &query,
                         Some(&sent),
                     )
                     .map_err(|e| profiles::refused(e, &worker))?;
@@ -250,6 +272,14 @@ impl Session {
                 Ok(Exit::Done)
             }
         }
+    }
+
+    /// The one answer that tells a configuration with what saving it takes
+    fn with_revision(&self, id: &str) -> Result<Value> {
+        let told = self.asker.ask("worker/listen", vec![json!(id)]);
+        self.asker
+            .ask_then("worker/unlisten", vec![json!(id)], |_| {});
+        told
     }
 
     pub fn package(&self, action: PackageDo) -> Result<Exit> {
@@ -268,17 +298,23 @@ impl Session {
             rest: &rest,
         };
         match action {
-            PackageDo::List => {
+            PackageDo::List(like) => {
                 /* As last checked: the registry is not asked for a list */
                 let known = self.api.get(&format!("{PACKAGES}/auto-update"));
                 let known = known.unwrap_or_default();
                 let updates = known["available"].as_array().cloned().unwrap_or_default();
-                let known = !updates.is_empty() || self.paired() != Some(false);
-                let exit = packages::list(out, &place, known.then_some(updates.as_slice()))?;
+                /* Not every user may ask, and one not paired is told of none */
+                let known = known["available"].is_array()
+                    && (!updates.is_empty() || self.paired() != Some(false));
+                let known = known.then_some(updates.as_slice());
+                let exit = packages::list(out, &place, &like, known, self.table_width())?;
                 self.tell_missing();
                 Ok(exit)
             }
+            /* No package has a `:` in its name */
+            PackageDo::Show { package } if package.contains(':') => self.element(&package),
             PackageDo::Show { package } => self.show_package(&package),
+            PackageDo::Contents(like) => self.contents(&like),
             PackageDo::Search(find) => self.search(&find),
             PackageDo::About { package } => self.about_package(&package),
             PackageDo::Upload { file } => self.upload_packages(&file),
@@ -336,7 +372,7 @@ impl Session {
                 out.note(&format!("{name}: not known if there is an update: {why}"));
             }
             let newer = text(offer, "newerMajor");
-            if !newer.is_empty() {
+            if !newer.is_empty() && !args.majors {
                 out.note(&format!(
                     "{name}: {newer} is there too, which no worker looks for: package install {name}@{newer}"
                 ));
@@ -347,7 +383,10 @@ impl Session {
             }
         }
         let troubled = offers.iter().any(|o| o["problem"].is_object());
-        offers.retain(|o| o["version"].is_string() && !o["problem"].is_object());
+        offers.retain(|o| {
+            let offered = o["version"].is_string() || args.majors && o["newerMajor"].is_string();
+            offered && !o["problem"].is_object()
+        });
         if offers.is_empty() {
             if troubled {
                 return Ok(Exit::Failed);
@@ -372,6 +411,9 @@ impl Session {
             place.install = format!("{PACKAGES}/registry/update-all");
             json!({})
         };
+        if args.majors {
+            what["majors"] = json!(true);
+        }
         if args.restart_workers {
             if !self.confirm(RESTARTS)? {
                 return Ok(Exit::Failed);

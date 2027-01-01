@@ -92,6 +92,9 @@ struct Paper<W> {
     /// The block as it stands, and whether it does
     block: Block,
     stands: bool,
+    /// The row the block began at when last written. While none stands, the
+    /// cursor is there
+    place: usize,
     color: bool,
 }
 
@@ -111,6 +114,9 @@ impl<W: Write> Paper<W> {
         if told.is_none() && self.stands && block == self.block {
             return Ok(());
         }
+        if told.is_none() && self.stands && block.rows.len() == self.block.rows.len() {
+            return self.redraw(block);
+        }
         let mut all = String::from("\x1b[?2026h\x1b[?25l");
         if self.stands {
             all += &format!("\x1b[{};1H\x1b[J", self.top() + 1);
@@ -128,17 +134,34 @@ impl<W: Write> Paper<W> {
             self.next = self.next.saturating_sub(over);
         }
         (self.block, self.stands) = (block, true);
+        self.place = self.top();
         for (n, row) in self.block.rows.iter().enumerate() {
             let shown = row.shown(self.color);
             all += &format!("\x1b[{};1H{shown}", self.top() + n + 1);
         }
-        let (row, column) = self.block.cursor;
-        all += &format!(
-            "\x1b[{};{}H\x1b[?25h\x1b[?2026l",
-            self.top() + row + 1,
-            column + 1
-        );
+        all += &self.ends();
         self.write(&all)
+    }
+
+    /// Those rows alone that are others now: a mark that turns is one, many
+    /// times a second
+    fn redraw(&mut self, block: Block) -> io::Result<()> {
+        let mut all = String::from("\x1b[?2026h\x1b[?25l");
+        let rows = block.rows.iter().zip(&self.block.rows).enumerate();
+        for (n, (row, _)) in rows.filter(|(_, (now, was))| now != was) {
+            let shown = row.shown(self.color);
+            all += &format!("\x1b[{};1H{shown}\x1b[K", self.top() + n + 1);
+        }
+        self.block = block;
+        all += &self.ends();
+        self.write(&all)
+    }
+
+    /// The cursor back to where one types
+    fn ends(&self) -> String {
+        let (row, column) = self.block.cursor;
+        let row = self.top() + row + 1;
+        format!("\x1b[{row};{}H\x1b[?25h\x1b[?2026l", column + 1)
     }
 
     /// The block away, the cursor where what is told goes on
@@ -146,26 +169,32 @@ impl<W: Write> Paper<W> {
         if self.stands {
             self.write(&format!("\x1b[{};1H\x1b[J", self.top() + 1))?;
         }
-        self.stands = false;
+        (self.place, self.stands) = (self.next, false);
         self.write(&format!("\x1b[{};1H", self.next + 1))
     }
 
     fn clear(&mut self) -> io::Result<()> {
-        (self.next, self.stands) = (0, false);
+        (self.next, self.place, self.stands) = (0, 0, false);
         self.write("\x1b[2J\x1b[1;1H")
     }
 
     /// Of another size by now, its rows moved by the terminal: `row` is where
-    /// it has the cursor, from which the block's own place is known
+    /// it has the cursor, from which the block's own place is known. It may be
+    /// so again before anything is drawn
     fn resized(&mut self, width: usize, height: usize, row: Option<usize>) -> io::Result<()> {
-        let gap = self.top().saturating_sub(self.next);
-        let before = self.block.rows.iter().take(self.block.cursor.0);
-        let before: usize = before.map(|r| rows_of(&r.plain(), width.max(1))).sum();
+        let gap = self.place.saturating_sub(self.next);
+        let above = if self.stands {
+            let before = self.block.rows.iter().take(self.block.cursor.0);
+            let before: usize = before.map(|r| rows_of(&r.plain(), width.max(1))).sum();
+            before + self.block.cursor.1 / width.max(1)
+        } else {
+            0
+        };
         let row = row.unwrap_or(height).min(height.saturating_sub(1));
-        let top = row.saturating_sub(before + self.block.cursor.1 / width.max(1));
+        let top = row.saturating_sub(above);
         (self.width, self.height) = (width, height);
         self.next = top.saturating_sub(gap);
-        self.stands = false;
+        (self.place, self.stands) = (top, false);
         self.write(&format!("\x1b[{};1H\x1b[J", top + 1))
     }
 }
@@ -222,6 +251,13 @@ pub fn width() -> usize {
     now().map_or(80, |t| t.desk().paper.width)
 }
 
+pub fn size_of() -> (usize, usize) {
+    now().map_or((80, 24), |t| {
+        let desk = t.desk();
+        (desk.paper.width, desk.paper.height)
+    })
+}
+
 /// Whether another waits to have it whole
 pub fn is_asked_for() -> bool {
     now().is_some_and(|t| t.desk().lent != Lent::No)
@@ -250,6 +286,20 @@ pub fn can() -> bool {
         && look::reads_codes()
 }
 
+/// An empty screen to begin on. What was on it goes up into the terminal's
+/// own history: it is not this program's to remove
+pub fn begin_anew() -> io::Result<()> {
+    let (_, height) = size()?;
+    let mut out = io::stdout();
+    out.write_all(all_up(height.into()).as_bytes())?;
+    out.flush()
+}
+
+/// So many rows from wherever the cursor is: those above it and its own go
+fn all_up(height: usize) -> String {
+    "\n".repeat(height) + "\x1b[1;1H"
+}
+
 impl Terminal {
     pub fn begin() -> io::Result<Arc<Self>> {
         let (column, row) = cursor::position()?;
@@ -257,13 +307,15 @@ impl Terminal {
         if column > 0 {
             println!();
         }
+        let next = usize::from(row + u16::from(column > 0)).min(usize::from(height) - 1);
         let this = Arc::new(Self {
             desk: Mutex::new(Desk {
                 paper: Paper {
                     out: io::stdout(),
                     width: width.into(),
                     height: usize::from(height).max(2),
-                    next: usize::from(row + u16::from(column > 0)).min(usize::from(height) - 1),
+                    next,
+                    place: next,
                     block: Block::default(),
                     stands: false,
                     color: look::on_stdout(),
@@ -309,6 +361,16 @@ impl Terminal {
         let row = cursor::position().ok().map(|(_, row)| row.into());
         let (width, height) = (width.into(), usize::from(height).max(2));
         self.desk().paper.resized(width, height, row)
+    }
+
+    /// Whether it has another size than is drawn for. The event that tells so is
+    /// lost where a key comes at the same time
+    pub fn is_resized(&self) -> bool {
+        let desk = self.desk();
+        size().is_ok_and(|(width, height)| {
+            (usize::from(width), usize::from(height).max(2))
+                != (desk.paper.width, desk.paper.height)
+        })
     }
 
     pub fn question(&self) -> Option<Question> {
@@ -421,6 +483,60 @@ mod tests {
             self.rows.iter().map(row).collect()
         }
 
+        /// As terminals do: a row that did not fit goes on in the next, and is
+        /// one again where it does. A row filled to its end is one that goes on
+        fn turn(&mut self, width: usize, takes_back: bool) {
+            let mut lines: Vec<Vec<char>> = vec![vec![]];
+            let mut at = (0, 0);
+            for (n, row) in self.rows.iter().enumerate() {
+                let line = lines.last_mut().unwrap();
+                if n == self.at.0 {
+                    at = (line.len() + self.at.1, 0);
+                }
+                line.extend(row);
+                let goes_on = row[self.width - 1] != ' ';
+                if n == self.at.0 {
+                    at.1 = lines.len() - 1;
+                }
+                if !goes_on && n + 1 < self.rows.len() {
+                    lines.push(vec![]);
+                }
+            }
+            let (column, its) = at;
+            let mut rows: Vec<Vec<char>> = vec![];
+            for (n, mut line) in lines.into_iter().enumerate() {
+                let long = line.iter().rposition(|c| *c != ' ').map_or(0, |l| l + 1);
+                let least = if n == its { column + 1 } else { 1 };
+                line.resize(long.max(least), ' ');
+                if n == its {
+                    self.at = (rows.len() + column / width, column % width);
+                }
+                rows.extend(line.chunks(width).map(|c| {
+                    let mut row = c.to_vec();
+                    row.resize(width, ' ');
+                    row
+                }));
+            }
+            let over = rows.len().saturating_sub(self.height);
+            for row in rows.drain(..over) {
+                let row = row.into_iter().collect::<String>();
+                self.gone.push(row.trim_end().to_owned());
+            }
+            self.at.0 -= over;
+            while rows.len() < self.height {
+                match self.gone.pop().filter(|_| takes_back) {
+                    Some(back) => {
+                        let mut row: Vec<char> = back.chars().collect();
+                        row.resize(width, ' ');
+                        rows.insert(0, row);
+                        self.at.0 += 1;
+                    }
+                    None => rows.push(vec![' '; width]),
+                }
+            }
+            (self.rows, self.width) = (rows, width);
+        }
+
         fn down(&mut self) {
             if self.at.0 + 1 < self.height {
                 self.at.0 += 1;
@@ -461,6 +577,7 @@ mod tests {
                                 assert!(told == "2" || self.at.1 == 0);
                                 self.rows[from..].fill(vec![' '; self.width]);
                             }
+                            'K' => self.rows[self.at.0][self.at.1..].fill(' '),
                             'm' | 'h' | 'l' => {}
                             other => panic!("{told}{other}"),
                         }
@@ -498,7 +615,20 @@ mod tests {
             next,
             block: Block::default(),
             stands: false,
+            place: next,
             color: true,
+        }
+    }
+
+    #[test]
+    fn begins_on_an_empty_screen_and_loses_nothing() {
+        for told in ["one", "one\r\ntwo\r\nthree", "1\r\n2\r\n3\r\n4\r\n5\r\n6"] {
+            let mut grid = Grid::new(20, 4);
+            grid.write_all(told.as_bytes()).unwrap();
+            grid.write_all(all_up(4).as_bytes()).unwrap();
+            assert_eq!(grid.shown(), [""; 4]);
+            assert_eq!(grid.gone, told.split("\r\n").collect::<Vec<_>>());
+            assert_eq!(grid.at, (0, 0));
         }
     }
 
@@ -528,6 +658,19 @@ mod tests {
             ["three", "four", "five", "six", "seven", "lab>"]
         );
         assert_eq!(p.out.gone, ["", "one", "two"]);
+    }
+
+    #[test]
+    fn writes_only_what_is_another_now() {
+        let mut p = paper(20, 5, 0);
+        p.draw(Some("one"), &block(&["| list · 9 s", "lab> "]))
+            .unwrap();
+        /* Shorter than before, and nothing of it is left */
+        p.out.rows[4][19] = '!';
+        p.draw(None, &block(&["/ list", "lab> "])).unwrap();
+        let shown = ["one", "", "", "/ list", "lab>               !"];
+        assert_eq!(p.out.shown(), shown);
+        assert_eq!(p.out.at, (4, 5));
     }
 
     #[test]
@@ -568,5 +711,73 @@ mod tests {
         p.resized(20, 2, Some(1)).unwrap();
         p.draw(None, &line).unwrap();
         assert_eq!(p.out.shown()[1], "lab>");
+    }
+
+    #[test]
+    fn keeps_its_place_over_more_than_one_new_size() {
+        let line = block(&["ends", "lab> "]);
+        /* Drawn between the two, or not come to it */
+        for drawn in [true, false] {
+            let mut p = paper(20, 8, 0);
+            p.draw(Some("a\nb\nc"), &line).unwrap();
+            for height in [10, 12] {
+                /* Higher: the terminal adds rows below, the cursor stays */
+                p.out.height = height;
+                p.out.rows.resize(height, vec![' '; 20]);
+                let row = p.out.at.0;
+                p.resized(20, height, Some(row)).unwrap();
+                if drawn {
+                    p.draw(None, &line).unwrap();
+                }
+            }
+            p.draw(Some("d"), &line).unwrap();
+            assert_eq!(p.out.shown()[..5], ["a", "b", "c", "d", ""], "{drawn}");
+            assert_eq!(p.out.shown()[10..], ["ends", "lab>"], "{drawn}");
+        }
+    }
+
+    #[test]
+    fn leaves_nothing_of_its_lines_in_another_width() {
+        let lines = |width: usize| {
+            let edge = "─".repeat(width - 1);
+            let mut lines = block(&["  offered", &edge, "> worker s", &edge, "  ● lab"]);
+            lines.cursor = (2, 10);
+            lines
+        };
+        let told = "one\ntwo\nthree";
+        /* With room over it, and with none; what went over the top taken back
+        by the terminal or not; drawn between two sizes or not */
+        for (height, takes_back, drawn) in [
+            (20, false, true),
+            (20, false, false),
+            (20, true, true),
+            (8, false, true),
+            (8, false, false),
+            (8, true, true),
+        ] {
+            let mut p = paper(80, height, 0);
+            p.draw(Some(told), &lines(80)).unwrap();
+            for width in [60, 41, 40, 25, 13, 30, 79, 80, 100] {
+                let case = format!("{height} {takes_back} {drawn} {width}");
+                p.out.turn(width, takes_back);
+                let row = p.out.at.0;
+                p.resized(width, height, Some(row)).unwrap();
+                if !drawn && width != 100 {
+                    continue;
+                }
+                p.draw(None, &lines(width)).unwrap();
+                let shown = p.out.shown();
+                let all = p.out.gone.iter().chain(&shown);
+                for (its, times) in [("─", 2), ("offered", 1), ("> worker s", 1), ("●", 1)] {
+                    let found = all.clone().filter(|r| r.contains(its)).count();
+                    assert_eq!(found, times, "{case} {its}: {shown:#?} {:#?}", p.out.gone);
+                }
+                let kept: Vec<_> = all.filter(|r| told.contains(r.as_str())).collect();
+                let kept: Vec<_> = kept.into_iter().filter(|r| !r.is_empty()).collect();
+                assert_eq!(kept, ["one", "two", "three"], "{case}");
+                assert_eq!(shown[height - 3], "> worker s", "{case}");
+                assert_eq!(p.out.at, (height - 3, 10), "{case}");
+            }
+        }
     }
 }

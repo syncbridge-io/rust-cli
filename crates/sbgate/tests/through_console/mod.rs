@@ -132,6 +132,10 @@ struct Ways {
     challenge: String,
     back: String,
     visits: usize,
+    /// What each visit was to ask for, though one is signed in
+    prompts: Vec<String>,
+    /// Whether the user may open the host
+    enters: bool,
     /// Keycloak's tokens given and not traded or revoked yet
     given: Vec<String>,
     unrevoked: Vec<String>,
@@ -185,6 +189,8 @@ fn console_then(engine: impl Engine, restarts_in: usize, then: &[&'static str]) 
         challenge: String::new(),
         back: String::new(),
         visits: 0,
+        prompts: vec![],
+        enters: true,
         given: vec![],
         unrevoked: vec![],
         made: vec![],
@@ -400,6 +406,7 @@ fn signed_in(
                                     host(AWAY, "south", "lab-2", false)] }),
             );
         }
+        _ if line == links() && !ways.enters => return refuses(403, "NO_PERMISSION"),
         _ if line == links() => {
             *gate.link.lock().unwrap() = Some("made-up-link".into());
             let url = format!("{gate_url}/console/hosts/{NORTH}/ui/?sb_connect=made-up-link");
@@ -441,6 +448,7 @@ fn browse(line: &str, ways: &Mutex<Ways>) {
     let answer = {
         let mut ways = ways.lock().unwrap();
         ways.visits += 1;
+        ways.prompts.push(of("prompt"));
         (ways.challenge, ways.back) = (of("code_challenge"), of("redirect_uri"));
         match ways.denies {
             Some(why) => format!("error={why}"),
@@ -698,7 +706,7 @@ fn lists_hosts_until_the_sign_in_ends() {
 
     /* Ended there: forgotten here */
     console.ways.lock().unwrap().made.clear();
-    let ran = console.run(&["--host", "north/lab-1", "--stdin"], &["worker list"]);
+    let ran = console.run(&["--host", "north/lab-1", "--stdin"], &["workers list"]);
     assert_eq!(ran.code, 4, "{ran:?}");
     assert!(ran.err.contains("has ended"), "{ran:?}");
     assert!(!console.file("secrets.json").contains("sbgs_"));
@@ -709,7 +717,7 @@ fn lists_hosts_until_the_sign_in_ends() {
 fn reaches_a_host_by_its_name_or_a_part_of_its_id() {
     let console = console(quiet(), 0).signed_in();
     for said in ["north/lab-1", "ACME/north/lab-1", "3f9a", NORTH] {
-        let ran = console.run(&["--host", said, "--stdin"], &["worker list"]);
+        let ran = console.run(&["--host", said, "--stdin"], &["workers list"]);
         assert_eq!(ran.code, 0, "{said}: {ran:?}");
         assert!(ran.out.contains("router"), "{ran:?}");
         assert!(
@@ -742,7 +750,7 @@ fn reaches_a_host_by_its_name_or_a_part_of_its_id() {
         let args = ["--host", said, "--stdin", "--user", "admin"];
         /* An address is of an engine, with a user of its own */
         let args = &args[..if said.contains([':', '@']) { 5 } else { 3 }];
-        let ran = console.run(args, &["worker list"]);
+        let ran = console.run(args, &["workers list"]);
         assert_eq!(ran.code, code, "{said}: {ran:?}");
         assert!(ran.err.contains(told), "{said}: {ran:?}");
     }
@@ -754,12 +762,12 @@ fn reaches_a_host_by_its_name_or_a_part_of_its_id() {
 fn takes_no_password_for_a_host_of_console() {
     let console = console(quiet(), 0).signed_in();
     let args = ["--host", "north/lab-1", "--user", "admin", "--stdin"];
-    let ran = console.run(&args, &[PASSWORD, "worker list"]);
+    let ran = console.run(&args, &[PASSWORD, "workers list"]);
     assert_eq!(ran.code, 2, "{ran:?}");
     assert!(ran.err.contains("--user is for"), "{ran:?}");
     assert!(!(ran.out + &ran.err).contains(PASSWORD));
     assert!(console.engine.lines().is_empty());
-    let ran = console.run(&["--stdin"], &[PASSWORD, "worker list"]);
+    let ran = console.run(&["--stdin"], &[PASSWORD, "workers list"]);
     assert_eq!(ran.code, 2, "{ran:?}");
     assert!(ran.err.contains("--stdin needs --user"), "{ran:?}");
 }
@@ -774,7 +782,7 @@ fn refuses_an_engine_too_new_through_the_gate_as_well() {
         0,
     )
     .signed_in();
-    let ran = console.run(&["--host", "3f9a", "--stdin"], &["worker list"]);
+    let ran = console.run(&["--host", "3f9a", "--stdin"], &["workers list"]);
     assert_eq!(ran.code, 1, "{ran:?}");
     assert!(
         ran.err.contains("`sbgate upgrade` installs a newer one"),
@@ -846,6 +854,50 @@ fn signs_in_anew_from_the_prompt() {
     assert!(console.file("secrets.json").contains("sbgs_2"));
 }
 
+fn sockets(console: &Console) -> Vec<String> {
+    let asked = console.engine.asked.lock().unwrap();
+    let opened = asked.iter().filter(|(line, _)| line == "SOCKET");
+    opened.map(|(_, cookie)| cookie.clone()).collect()
+}
+
+/// The live connection is of who opened it: another one is opened, though it
+/// is well
+#[test]
+fn goes_on_as_another_user_on_the_live_connection_too() {
+    let console = console(quiet(), 0).signed_in();
+    let mut sbgate = console.typed("20", &LAB);
+    sbgate.waits_for("Connected to");
+    sbgate.say("login");
+    sbgate.waits_for("Goes on with acme/north/lab-1 as eve");
+    sbgate.waits_for("Connected again");
+    let (code, told) = sbgate.leave();
+    assert_eq!(code, 0, "{told}");
+    assert!(!told.contains("Connection lost"), "{told}");
+    let opened = sockets(&console);
+    assert_eq!(opened.len(), 2, "{opened:?}");
+    assert!(opened[0].contains("made-up-1.") && opened[1].contains("made-up-2."));
+    /* The browser may be signed in as the one before */
+    assert_eq!(console.ways.lock().unwrap().prompts, ["", "login"]);
+}
+
+/// Who may not open the host does nothing there by the way of the one before
+#[test]
+fn does_nothing_for_who_may_not_open_the_host() {
+    let console = console(quiet(), 0).signed_in();
+    let mut sbgate = console.typed("20", &LAB);
+    sbgate.waits_for("Connected to");
+    console.ways.lock().unwrap().enters = false;
+    let before = console.engine.lines().len();
+    sbgate.say("login");
+    sbgate.waits_for("Connection lost");
+    sbgate.say("worker start router --no-wait");
+    let (code, told) = sbgate.leave();
+    assert_eq!(code, 5, "{told}");
+    assert!(!told.contains("Goes on with"), "{told}");
+    assert_eq!(console.engine.lines().len(), before, "{told}");
+    assert_eq!(sockets(&console).len(), 1);
+}
+
 /// A command is told, once in a while. What it does by itself is not
 #[test]
 fn tells_console_of_use_alone() {
@@ -855,7 +907,7 @@ fn tells_console_of_use_alone() {
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(console.count(USED), 1, "as it began, no more");
     for _ in 0..5 {
-        sbgate.say("worker list");
+        sbgate.say("workers list");
     }
     console.waits_for(USED, 2);
     std::thread::sleep(Duration::from_millis(300));
@@ -917,6 +969,7 @@ fn has_nothing_to_hold_on_an_engine_here() {
     let ran = Stand::new(quiet()).run(&[], &["awake 1h", "login"]);
     assert_eq!(ran.code, 2, "{ran:?}");
     assert_eq!(ran.err.matches("For a host of Console's").count(), 2);
+    assert!(ran.err.contains("connect with `--user <name>`"), "{ran:?}");
 }
 
 /// While SyncBridge restarts the gate answers for it, that it is not there
@@ -954,7 +1007,7 @@ fn waits_for_a_switch_through_the_gate() {
         let console = console_then(engine, away, then).signed_in();
         console.run(
             &["--host", "3f9a", "--stdin", "--yes"],
-            &["version switch 1.44.0"],
+            &["system version switch 1.44.0"],
         )
     };
     let ran = switch(2, &[], &[Some("1.44.0")]);
@@ -1001,6 +1054,39 @@ impl Engine for Speaks {
     }
 }
 
+/// All there is to look at by hand: what waits for an approval too
+#[derive(Default)]
+struct Tried(Allowing);
+
+impl Engine for Tried {
+    fn http(&mut self, line: &str) -> Value {
+        Speaks.http(line)
+    }
+
+    fn sent(&mut self, line: &str, body: &Value) -> Option<(&'static str, Value)> {
+        if line.starts_with("GET /settings/resources?worker=") {
+            let history: Vec<Value> = (0..720_u64)
+                .map(|n| {
+                    json!({ "at": 1_798_000_000_000 + n * 5000, "cpu": n % 90, "memory": n,
+                    "netIn": n, "diskRead": 720 - n })
+                })
+                .collect();
+            let its = json!({ "id": "a1", "running": true, "cpu": 12.5, "memory": 1_234_567_890,
+                "diskRead": 126_464, "diskWrite": 126_464, "netIn": 126_464, "netOut": 126_464,
+                "processes": 12, "threads": 140, "openFiles": 91, "history": history });
+            return Some(("200 OK", json!({ "workers": [its] })));
+        }
+        self.0.sent(line, body)
+    }
+
+    fn asked(&mut self, event: &str, args: &[Value]) -> (Value, Vec<Then>) {
+        match event {
+            "workers/listen" => self.0.asked(event, args),
+            _ => Speaks.asked(event, args),
+        }
+    }
+}
+
 /// To try the screen by hand: `cargo test -p sbgate --test connect -- --ignored
 /// --nocapture stays`, then sbgate with the variables it tells. Its sign-in
 /// ends in the seconds told by SB_TRY_ENDS: for want of use, or with
@@ -1008,7 +1094,9 @@ impl Engine for Speaks {
 #[test]
 #[ignore = "stays for minutes, to be tried by hand"]
 fn stays() {
-    let console = console(Speaks, 0).signed_in();
+    let tried = Tried::default();
+    let bodies = tried.0.bodies.clone();
+    let console = console(tried, 0).signed_in();
     let ends = std::env::var("SB_TRY_ENDS").ok();
     if let Some(ends) = ends.and_then(|e| e.parse().ok()) {
         let mut ways = console.ways.lock().unwrap();
@@ -1024,4 +1112,5 @@ fn stays() {
         console.kept_in().display()
     );
     std::thread::sleep(Duration::from_secs(120));
+    println!("Changes sent: {:?}", bodies.lock().unwrap());
 }

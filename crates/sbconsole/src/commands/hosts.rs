@@ -2,18 +2,18 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use ureq::http::Method;
 
-use super::{Context, full_name, named};
+use super::{Context, full_name};
 use crate::cli::{AlertAction, HostAction, HostField, MaintenanceAction};
 use sbcommon::api::{Does, encode};
 use sbcommon::error::{Exit, Failure, Result};
+use sbcommon::ids;
+use sbcommon::narrow::{HostsLike, tags_of, with_column};
 use sbcommon::output::text;
 use sbcommon::time::span;
 
-const ALERTS_MOST: usize = 200;
-
 pub fn run(ctx: &Context, action: HostAction) -> Result<Exit> {
     match action {
-        HostAction::List { workspace } => list(ctx, workspace.as_deref()),
+        HostAction::List { like, workspace } => list(ctx, &like, workspace.as_deref()),
         HostAction::Show => show(ctx),
         HostAction::Set { what, value } => set(ctx, what, &value),
         HostAction::Delete => delete(ctx),
@@ -72,7 +72,7 @@ fn delete(ctx: &Context) -> Result<Exit> {
     Ok(Exit::Done)
 }
 
-fn list(ctx: &Context, workspace: Option<&str>) -> Result<Exit> {
+fn list(ctx: &Context, like: &HostsLike, workspace: Option<&str>) -> Result<Exit> {
     let out = &ctx.out;
     let mut hosts = ctx.api()?.list("/hosts", &[])?;
     if let Some(said) = workspace {
@@ -85,19 +85,23 @@ fn list(ctx: &Context, workspace: Option<&str>) -> Result<Exit> {
             name.to_lowercase() == said || format!("{owner}/{name}").to_lowercase() == said
         });
     }
+    let some = !hosts.is_empty();
+    let hosts = like.of(out, hosts, full_name);
     if out.json {
         out.json(&Value::Array(hosts));
         return Ok(Exit::Done);
     }
     if hosts.is_empty() {
-        out.line("No hosts");
+        if !some {
+            out.line("No hosts");
+        }
         return Ok(Exit::Done);
     }
-    let rows: Vec<Vec<String>> = hosts
+    let mut rows: Vec<Vec<String>> = hosts
         .iter()
         .map(|h| {
             vec![
-                named(h).short_id().to_owned(),
+                ids::short(&text(h, "id")).to_owned(),
                 full_name(h),
                 state_of(h),
                 text(h, "version"),
@@ -110,10 +114,10 @@ fn list(ctx: &Context, workspace: Option<&str>) -> Result<Exit> {
             ]
         })
         .collect();
-    out.table(
-        &["ID", "HOST", "STATE", "VERSION", "WORKERS", "LAST SEEN"],
-        &rows,
-    );
+    let mut head = vec!["ID", "HOST", "STATE", "VERSION", "WORKERS", "LAST SEEN"];
+    let tags = hosts.iter().map(tags_of).collect();
+    with_column(&mut head, &mut rows, 2, "TAGS", tags);
+    out.table(&head, &rows);
     Ok(Exit::Done)
 }
 
@@ -147,12 +151,6 @@ fn show(ctx: &Context) -> Result<Exit> {
         out.json(&h);
         return Ok(Exit::Done);
     }
-    let tags: Vec<_> = h["tags"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
     out.fields(&[
         ("Host", full_name(&h)),
         ("Id", text(&h, "id")),
@@ -167,7 +165,7 @@ fn show(ctx: &Context) -> Result<Exit> {
         ("Workers", workers_of(&h)),
         ("About", text(&h, "description")),
         ("Location", text(&h, "location")),
-        ("Tags", tags.join(", ")),
+        ("Tags", tags_of(&h)),
         ("Time zone", text(&h, "timeZone")),
         ("Maintenance", {
             let until = out.time(&h["maintenanceUntil"]);
@@ -218,8 +216,13 @@ pub fn maintenance(ctx: &Context, action: MaintenanceAction) -> Result<Exit> {
 pub fn alerts(ctx: &Context, action: AlertAction) -> Result<Exit> {
     let out = &ctx.out;
     let host = ctx.host()?;
-    let open = match action {
-        AlertAction::List { open } => open,
+    let (open, resolved, before, lines) = match action {
+        AlertAction::List {
+            open,
+            resolved,
+            before,
+            lines,
+        } => (open, resolved, before, lines),
         AlertAction::MarkSeen { alert } => {
             let path = host.path(&format!("/alerts/{}/seen", encode(&alert)));
             host.api
@@ -228,10 +231,14 @@ pub fn alerts(ctx: &Context, action: AlertAction) -> Result<Exit> {
             return Ok(Exit::Done);
         }
     };
-    let mut query = vec![("limit", ALERTS_MOST.to_string())];
+    let mut query = vec![("limit", lines.to_string())];
     if open {
         query.push(("state", "open".into()));
     }
+    if resolved {
+        query.push(("state", "resolved".into()));
+    }
+    query.extend(before.map(|b| ("before", b)));
     let alerts = host.api.list(&host.path("/alerts"), &query)?;
     if out.json {
         out.json(&Value::Array(alerts));
@@ -271,8 +278,11 @@ pub fn alerts(ctx: &Context, action: AlertAction) -> Result<Exit> {
         &["ID", "OPENED", "KIND", "OF", "ABOUT", "RESOLVED", "SEEN BY"],
         &rows,
     );
-    if rows.len() == ALERTS_MOST {
-        out.note(&format!("The newest {ALERTS_MOST} alone"));
+    if let Some(last) = alerts.last().filter(|_| rows.len() == lines as usize) {
+        out.note(&format!(
+            "There may be older ones: --before {}",
+            text(last, "id")
+        ));
     }
     Ok(Exit::Done)
 }

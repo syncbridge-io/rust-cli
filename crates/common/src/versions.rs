@@ -237,7 +237,9 @@ impl Versions<'_> {
                 let newer = text(&offer.release, "version");
                 if !newer.is_empty() {
                     let how = if offer.kept { "switch" } else { "download" };
-                    out.line(&format!("There is a newer one: version {how} {newer}"));
+                    out.line(&format!(
+                        "There is a newer one: system version {how} {newer}"
+                    ));
                 }
                 let needs = offer.needs;
                 if !needs.is_empty() {
@@ -282,7 +284,7 @@ impl Versions<'_> {
                     }
                     let version = text(&job, "version");
                     let version = if version.is_empty() { called } else { &version };
-                    out.tell(&format!("Runs with: version switch {version}"));
+                    out.tell(&format!("Runs with: system version switch {version}"));
                     return Ok(Exit::Done);
                 }
                 "failed" => {
@@ -309,14 +311,14 @@ impl Versions<'_> {
                 Ok(_) => {
                     return Err(Failure::new(
                         Exit::Unknown,
-                        "How it ended is not known. See `version list`",
+                        "How it ended is not known. See `system version list`",
                     ));
                 }
                 Err(e) if e.is_passing() && heard.elapsed() < paced(AWAY) => {}
                 Err(mut e) => {
                     e.exit = Exit::Unknown;
                     e.message = format!(
-                        "It was begun, how it ended is not known: {}. See `version list`",
+                        "It was begun, how it ended is not known: {}. See `system version list`",
                         e.message.trim_end_matches('.')
                     );
                     return Err(e);
@@ -433,7 +435,7 @@ impl Versions<'_> {
             let status = match self.api.get(&self.base) {
                 Ok(status) => status,
                 Err(e) if e.status == Some(401) => {
-                    return Err(not_known(&self.signed_out("`version list`")));
+                    return Err(not_known(&self.signed_out("`system version list`")));
                 }
                 Err(e) if e.is_passing() => {
                     /* Console itself, or a host that is busy, may not answer */
@@ -470,7 +472,7 @@ impl Versions<'_> {
                 )));
             }
         }
-        Err(not_known("it took too long. See `version list`"))
+        Err(not_known("it took too long. See `system version list`"))
     }
 
     /// One kept, the factory's, or the one Console offers
@@ -482,7 +484,7 @@ impl Versions<'_> {
             let release = self.offer()?.release;
             if text(&release, "version") != version {
                 return Err(Failure::failed(format!(
-                    "No version \"{version}\" is kept or offered (`version list` tells them)"
+                    "No version \"{version}\" is kept or offered (`system version list` tells them)"
                 )));
             }
             Some(release)
@@ -568,7 +570,7 @@ impl Versions<'_> {
         let before = self.api.get(&self.system)?;
         if before["possible"] != true {
             return Err(Failure::failed(format!(
-                "Not updated by apt: {}. `version download` brings a version another way",
+                "Not updated by apt: {}. `system version download` brings a version another way",
                 text(&before, "reason").trim_end_matches('.')
             )));
         }
@@ -699,7 +701,7 @@ impl Versions<'_> {
         }
         if !kept(&status).any(|v| text(v, "version") == version) {
             return Err(Failure::failed(format!(
-                "No version \"{version}\" is kept (`version list` tells them)"
+                "No version \"{version}\" is kept (`system version list` tells them)"
             )));
         }
         if !(self.confirm)(&format!("Remove version {version} from {}?", self.name))? {

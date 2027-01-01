@@ -8,14 +8,16 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll, read};
-use jiff::SignedDuration;
 use unicode_width::UnicodeWidthStr;
 
 use super::editor::{Did, Editor};
-use super::prompt::{Assistant, Next};
+use super::footer::{Status, legend, panel, rule, shortened};
+use super::history::History;
+use super::prompt::{Assistant, Next, alike, called};
 use super::terminal::{self, Block, Question, Terminal};
 use super::{INTERRUPTED, Session, Taken, Then, end_now};
-use crate::signin::{Notice, shown};
+use crate::signin::Notice;
+use sbcommon::busy;
 use sbcommon::error::{Exit, Failure, Result};
 use sbcommon::look::{Look, Row};
 use sbcommon::pace::paced;
@@ -25,72 +27,68 @@ use sbcommon::update::News;
 const TURN: Duration = Duration::from_millis(50);
 /// No hand is this quick after an Enter. A paste is, though not at once
 const PASTED: Duration = Duration::from_millis(20);
-const PANEL: usize = 58;
 /// How often it is read what was heard of a newer sbgate
 const HEARS: Duration = Duration::from_secs(30);
 /// Of what Tab finds
 const LISTED: usize = 8;
+/// Of what is offered while one types
+const OFFERED: usize = 6;
 
 /// What is on the bottom rows, beside the line itself
 #[derive(Default)]
 struct Around {
     notice: Option<Notice>,
-    /// What goes on, and until when; over it, that this sbgate is not safe
+    /// That this sbgate is not safe
     states: Vec<Row>,
+    status: Status,
+    runs: Option<Runs>,
     found: Vec<String>,
+    offers: Vec<Row>,
 }
 
-pub fn left_of(left: SignedDuration) -> String {
-    let seconds = left.as_secs().max(0);
-    match seconds / 60 {
-        0 => format!("{seconds} s"),
-        minutes => format!("{minutes} min {} s", seconds % 60),
+/// The command that runs
+#[derive(Clone)]
+struct Runs {
+    what: String,
+    since: Instant,
+    /// Typed after it, and not begun yet
+    waiting: usize,
+    /// Told to stop, and not over yet
+    stops: bool,
+}
+
+impl Runs {
+    /// None before it takes long enough to wonder
+    fn row(&self, now: Instant, room: usize) -> Option<Row> {
+        let gone = now.duration_since(self.since);
+        if gone < busy::SOON {
+            return None;
+        }
+        let mut told = vec![busy::so_far(gone)];
+        if self.stops {
+            told.push("stopping".into());
+        }
+        if self.waiting > 0 {
+            told.push(format!("{} more to run", self.waiting));
+        }
+        told.retain(|t| !t.is_empty());
+        let mut row = Row::of(busy::mark(gone).to_string(), Look::Info)
+            .and(format!(" {}", self.what), Look::Plain);
+        for t in told {
+            row = row.and(format!(" · {t}"), Look::Dim);
+        }
+        let key = if self.stops {
+            ("Ctrl-C again", "leave sbgate")
+        } else {
+            ("Ctrl-C", "stop")
+        };
+        let key = legend(&[key]);
+        let whole = row.plain().width() + 3 + key.plain().width();
+        if whole <= room {
+            row = row.and("   ", Look::Plain).with(key);
+        }
+        Some(shortened(row, room))
     }
-}
-
-pub fn warning_of(notice: Notice) -> (String, &'static str) {
-    match notice {
-        Notice::Unused(left) => (
-            format!("Your sign-in ends in {}: nothing was done", left_of(left)),
-            "Any key goes on",
-        ),
-        Notice::Limit(left) => (
-            format!("Your sign-in ends in {}, whatever is done", left_of(left)),
-            "`login` makes a new one",
-        ),
-        Notice::Untold(left) => (
-            format!("Console is not reached. Sign-in ends in {}", left_of(left)),
-            "It is put off once Console answers",
-        ),
-        Notice::Ended => (
-            "Your sign-in to Console has ended".into(),
-            "Type `login` to go on",
-        ),
-    }
-}
-
-fn panel(notice: Notice, width: usize) -> Vec<Row> {
-    let inner = PANEL.min(width.saturating_sub(5));
-    let look = if notice == Notice::Ended {
-        Look::Error
-    } else {
-        Look::Warning
-    };
-    let line = |text: &str| {
-        let text = Row::of(text, Look::Plain).cut(inner);
-        let left = inner - text.plain().width();
-        let mut row = Row::of("│ ", look);
-        row.0.extend(text.0);
-        row.and(" ".repeat(left), Look::Plain).and(" │", look)
-    };
-    let edge = "─".repeat(inner + 2);
-    let (what, then) = warning_of(notice);
-    vec![
-        Row::of(format!("╭{edge}╮"), look),
-        line(&what),
-        line(then),
-        Row::of(format!("╰{edge}╯"), look),
-    ]
 }
 
 /// In as many columns as there is room for
@@ -110,6 +108,36 @@ fn in_columns(found: &[String], width: usize) -> Vec<Row> {
         .collect();
     if high > LISTED {
         rows.push(Row::of("... and more: type on, then Tab", Look::Dim));
+    }
+    rows
+}
+
+/// Each on its row, with what it does. In a low terminal fewer, for what was
+/// told to stay in sight
+fn offered(found: &[Next], width: usize, height: usize) -> Vec<Row> {
+    let most = OFFERED.min(height / 4);
+    if most == 0 {
+        return vec![];
+    }
+    let shown = &found[..found.len().min(most)];
+    let wide = shown.iter().map(|n| n.shown.width()).max().unwrap_or(0);
+    let mut rows: Vec<Row> = shown
+        .iter()
+        .map(|n| {
+            let left = " ".repeat(wide - n.shown.width() + 3);
+            let look = if n.about.is_empty() {
+                Look::Plain
+            } else {
+                Look::Info
+            };
+            let row = Row::of("  ", Look::Plain).and(&n.shown, look);
+            let row = row.and(left, Look::Plain).and(&n.about, Look::Dim);
+            shortened(row.trimmed(), width.saturating_sub(1))
+        })
+        .collect();
+    if found.len() > most {
+        let more = format!("  ... and {} more", found.len() - most);
+        rows.push(Row::of(more, Look::Dim));
     }
     rows
 }
@@ -160,10 +188,22 @@ fn window(line: Row, at: usize, room: usize) -> (Row, usize) {
     (out, before - dropped)
 }
 
-fn block(around: &Around, ask: Row, line: Row, at: usize, width: usize) -> Block {
+fn block(
+    around: &Around,
+    ask: Row,
+    line: Row,
+    at: usize,
+    (width, height): (usize, usize),
+) -> Block {
+    let rule = rule(width, height);
     let mut rows = around.notice.map(|n| panel(n, width)).unwrap_or_default();
     rows.extend(in_columns(&around.found, width));
+    rows.extend(around.offers.iter().cloned());
     rows.extend(around.states.iter().cloned());
+    /* What is typed comes first where there is little room */
+    let runs = around.runs.as_ref().filter(|_| height > 3);
+    rows.extend(runs.and_then(|r| r.row(Instant::now(), width.saturating_sub(1))));
+    rows.extend(rule.clone());
     /* A long question goes on over some rows, the answer after the last */
     let mut asks = wrapped(ask, width.saturating_sub(12).max(8));
     let ask = asks.pop().unwrap_or_default();
@@ -172,24 +212,11 @@ fn block(around: &Around, ask: Row, line: Row, at: usize, width: usize) -> Block
     let (line, column) = window(line, at, width.saturating_sub(begin + 1).max(4));
     let mut last = ask;
     last.0.extend(line.0);
+    let cursor = (rows.len(), begin + column);
     rows.push(last);
-    Block {
-        cursor: (rows.len() - 1, begin + column),
-        rows,
-    }
-}
-
-/// Once it is there no more, `all` begin alike this far
-fn alike(all: &[Next]) -> &str {
-    let first = all.first().map_or("", |n| n.text.as_str());
-    all.iter().fold(first, |so_far, next| {
-        let same = so_far
-            .char_indices()
-            .zip(next.text.chars())
-            .take_while(|((_, a), b)| a == b)
-            .last();
-        same.map_or("", |((at, c), _)| &so_far[..at + c.len_utf8()])
-    })
+    rows.extend(rule);
+    rows.extend(around.status.rows(width, height, true));
+    Block { rows, cursor }
 }
 
 struct Screen<'a> {
@@ -197,6 +224,9 @@ struct Screen<'a> {
     terminal: &'a Terminal,
     assistant: &'a Assistant,
     line: Editor,
+    history: History,
+    /// Whether one types: a line taken from before is offered nothing
+    types: bool,
     around: Around,
     /// Asked by the command that runs, and what is typed for it
     question: Option<(Question, Editor)>,
@@ -214,11 +244,18 @@ impl Session {
         let failed = |e: io::Error| Failure::failed(format!("The screen could not be used: {e}"));
         let terminal = Terminal::begin().map_err(failed)?;
         let assistant = self.assistant();
+        let history = History::open();
+        let mut line = Editor::default();
+        for typed in history.lines() {
+            line.remember(&typed);
+        }
         let mut screen = Screen {
             session: self,
             terminal: &terminal,
             assistant: &assistant,
-            line: Editor::default(),
+            line,
+            history,
+            types: false,
             around: Around::default(),
             question: None,
             waiting: VecDeque::new(),
@@ -259,19 +296,31 @@ impl Screen<'_> {
                     }
                 };
                 runs = false;
+                self.around.runs = None;
                 self.assistant.forget();
-                if taken.kept {
+                if taken.kept && !matches!(taken.ended, Ok(Then::Forget)) {
                     self.line.remember(&line);
+                    self.history.add(&line, taken.exit);
                 }
                 match taken.ended {
                     Ok(Then::Leave) => return Ok(Ok(Exit::Done)),
                     Ok(Then::GoOn) => {}
+                    Ok(Then::Forget) => self.line.forget(),
                     Err(e) => return Ok(Err(e)),
                 }
+            }
+            if self.terminal.is_resized() {
+                self.terminal.resized()?;
             }
             if !runs && let Some(line) = self.waiting.pop_front() {
                 INTERRUPTED.store(false, Ordering::Relaxed);
                 runs = true;
+                self.around.runs = Some(Runs {
+                    what: called(&self.assistant.commands, &line),
+                    since: Instant::now(),
+                    waiting: 0,
+                    stops: false,
+                });
                 let _ = send.send(line);
             }
             if self.question.is_none() {
@@ -308,12 +357,15 @@ impl Screen<'_> {
                             None => &mut self.line,
                         };
                         line.paste(&text);
+                        self.types = false;
                         self.around.found.clear();
                     }
                     Event::Resize(..) => {
                         /* Of many at once the last one counts */
                         while poll(Duration::from_millis(30))? {
-                            if !matches!(read()?, Event::Resize(..)) {
+                            let event = read()?;
+                            if !matches!(event, Event::Resize(..)) {
+                                self.ahead.push_back(event);
                                 break;
                             }
                         }
@@ -353,17 +405,17 @@ impl Screen<'_> {
     fn look_around(&mut self) {
         let console = self.session.console.as_ref();
         self.around.notice = console.and_then(|c| c.notice());
-        let follows = self.session.followed();
-        let follows = follows.map(|name| format!("Following {name}: Ctrl-C ends it"));
-        let awake = console.and_then(|c| c.awake());
-        let awake = awake.map(|until| {
-            let until = shown(&self.session.out, until);
-            format!("Awake until {until}: `awake off` ends it")
-        });
-        let small = follows.into_iter().chain(awake);
-        let small = small.map(|s| Row::of(s, Look::Dim));
+        self.around.status = self.session.status();
+        if let Some(runs) = &mut self.around.runs {
+            runs.waiting = self.waiting.len();
+            runs.stops = INTERRUPTED.load(Ordering::Relaxed);
+            /* It waits for the person now, and goes on after the answer */
+            if self.question.is_some() {
+                runs.since = Instant::now();
+            }
+        }
         self.hear();
-        self.around.states = self.unsafe_now.clone().into_iter().chain(small).collect();
+        self.around.states = self.unsafe_now.clone().into_iter().collect();
     }
 
     /// A connection may stay open for days: what is out meanwhile is told on it
@@ -388,8 +440,23 @@ impl Screen<'_> {
         self.unsafe_now = now;
     }
 
-    fn draw(&self) -> io::Result<()> {
-        let width = terminal::width();
+    fn offer(&self) -> (String, Vec<Next>) {
+        let is_shown = self.types
+            && self.question.is_none()
+            && self.around.notice.is_none()
+            && self.around.found.is_empty()
+            && self.line.at() == self.line.text().len();
+        if is_shown {
+            self.assistant.offer(self.line.text())
+        } else {
+            Default::default()
+        }
+    }
+
+    fn draw(&mut self) -> io::Result<()> {
+        let (width, height) = terminal::size_of();
+        let (rest, found) = self.offer();
+        self.around.offers = offered(&found, width, height);
         let block = match &self.question {
             Some((question, line)) => {
                 let typed = if question.hidden {
@@ -400,7 +467,7 @@ impl Screen<'_> {
                 let at = line.text()[..line.at()].chars().count();
                 let at = if question.hidden { at } else { line.at() };
                 let line = Row::of(typed, Look::Plain);
-                block(&self.around, ask_of(question), line, at, width)
+                block(&self.around, ask_of(question), line, at, (width, height))
             }
             None => {
                 let look = if self.session.live.connected() {
@@ -408,9 +475,10 @@ impl Screen<'_> {
                 } else {
                     Look::Warning
                 };
-                let ask = Row::of(format!("{}> ", self.session.name), look);
+                let ask = Row::of("> ", look);
                 let line = self.assistant.drawn(self.line.text(), self.line.at());
-                block(&self.around, ask, line, self.line.at(), width)
+                let line = line.and(rest, Look::Dim);
+                block(&self.around, ask, line, self.line.at(), (width, height))
             }
         };
         self.terminal.draw(block)
@@ -432,11 +500,34 @@ impl Screen<'_> {
             self.around.notice = None;
             return None;
         }
-        self.around.found.clear();
         if self.question.is_some() {
+            self.around.found.clear();
             self.answer(key);
             return None;
         }
+        if key.modifiers == KeyModifiers::NONE {
+            let (rest, found) = match key.code {
+                KeyCode::Right | KeyCode::Esc => self.offer(),
+                _ => Default::default(),
+            };
+            if key.code == KeyCode::Right && !rest.is_empty() {
+                self.complete();
+                return None;
+            }
+            if key.code == KeyCode::Esc && !found.is_empty() {
+                self.types = false;
+                return None;
+            }
+        }
+        self.around.found.clear();
+        let is_a_letter = !key.modifiers.contains(KeyModifiers::CONTROL)
+            || key.modifiers.contains(KeyModifiers::ALT);
+        self.types = match key.code {
+            KeyCode::Char(_) => is_a_letter,
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Tab => true,
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => self.types,
+            _ => false,
+        };
         match self.line.key(key) {
             Did::Edited => {}
             Did::Complete => self.complete(),
@@ -445,7 +536,7 @@ impl Screen<'_> {
             }
             Did::Enter => {
                 let line = self.line.take();
-                let mut told = Row::of(format!("{}> ", self.session.name), Look::Dim);
+                let mut told = Row::of("> ", Look::Dim);
                 told.0.extend(self.assistant.drawn(&line, 0).0);
                 self.session.out.row(&told);
                 if !line.trim().is_empty() {
@@ -527,7 +618,66 @@ fn ask_of(question: &Question) -> Row {
 
 #[cfg(test)]
 mod tests {
+    use jiff::SignedDuration;
+
     use super::*;
+
+    #[test]
+    fn leaves_a_low_terminal_to_what_was_told() {
+        let rows = |height| {
+            let (ask, line) = (Row::of("> ", Look::Ok), Row::default());
+            block(&Around::default(), ask, line, 0, (80, height))
+                .rows
+                .len()
+        };
+        assert_eq!([rows(12), rows(11), rows(3)], [4, 2, 1]);
+    }
+
+    #[test]
+    fn tells_what_runs_once_it_takes_long() {
+        let now = Instant::now();
+        let mut runs = Runs {
+            what: "package list".into(),
+            since: now,
+            waiting: 0,
+            stops: false,
+        };
+        let told = |runs: &Runs, ms: u64, room| {
+            let row = runs.row(now + Duration::from_millis(ms), room);
+            /* Without the mark: it turns */
+            row.map(|r| r.plain().chars().skip(2).collect::<String>())
+        };
+        assert_eq!(told(&runs, 200, 80), None);
+        assert_eq!(told(&runs, 400, 80).unwrap(), "package list   Ctrl-C: stop");
+        assert_eq!(
+            told(&runs, 3400, 80).unwrap(),
+            "package list · 3 s   Ctrl-C: stop"
+        );
+        assert_eq!(told(&runs, 3400, 24).unwrap(), "package list · 3 s");
+        (runs.waiting, runs.stops) = (2, true);
+        assert_eq!(
+            told(&runs, 65_000, 90).unwrap(),
+            "package list · 1 min 5 s · stopping · 2 more to run   Ctrl-C again: leave sbgate"
+        );
+        let around = Around {
+            runs: Some(Runs {
+                since: now.checked_sub(Duration::from_secs(5)).unwrap(),
+                ..runs
+            }),
+            ..Around::default()
+        };
+        let drawn = |height| {
+            let (ask, line) = (Row::of("> ", Look::Ok), Row::default());
+            plain(&block(&around, ask, line, 0, (80, height)))
+        };
+        assert!(
+            drawn(24)[0].contains("package list · 5 s"),
+            "{:?}",
+            drawn(24)
+        );
+        assert_eq!(drawn(24)[2], "> ");
+        assert_eq!(drawn(3), ["> "]);
+    }
 
     fn plain(block: &Block) -> Vec<String> {
         block.rows.iter().map(Row::plain).collect()
@@ -537,11 +687,11 @@ mod tests {
     fn warns_over_the_command_line() {
         let around = Around {
             notice: Some(Notice::Unused(SignedDuration::from_secs(252))),
-            states: vec![Row::of("Following hl7", Look::Dim)],
-            found: vec![],
+            states: vec![Row::of("Not safe, update", Look::Error)],
+            ..Around::default()
         };
         let line = Row::of("worker li", Look::Plain);
-        let drawn = block(&around, Row::of("lab> ", Look::Ok), line, 9, 40);
+        let drawn = block(&around, Row::of("> ", Look::Ok), line, 9, (40, 24));
         assert_eq!(
             plain(&drawn),
             [
@@ -549,13 +699,14 @@ mod tests {
                 "│ Your sign-in ends in 4 min 12 s: no │",
                 "│ Any key goes on                     │",
                 "╰─────────────────────────────────────╯",
-                "Following hl7",
-                "lab> worker li",
+                "Not safe, update",
+                "───────────────────────────────────────",
+                "> worker li",
+                "───────────────────────────────────────",
+                "●  · reconnecting",
             ]
         );
-        assert_eq!(drawn.cursor, (5, 14));
-        assert_eq!(left_of(SignedDuration::from_secs(59)), "59 s");
-        assert!(warning_of(Notice::Ended).1.contains("login"));
+        assert_eq!(drawn.cursor, (6, 11));
     }
 
     #[test]
@@ -564,12 +715,18 @@ mod tests {
         let long = "0123456789abcdefghij";
         let of = |at: usize| {
             let line = Row::of(long, Look::Plain);
-            let drawn = block(&Around::default(), ask(), line, at, 16);
+            let drawn = block(&Around::default(), ask(), line, at, (16, 3));
             let shown = drawn.rows[0].cut(15).plain();
             (shown, drawn.cursor.1)
         };
         let asks = Row::of("Delete router, with its logs? [y/N] ", Look::Warning);
-        let drawn = block(&Around::default(), asks, Row::of("y", Look::Plain), 1, 30);
+        let drawn = block(
+            &Around::default(),
+            asks,
+            Row::of("y", Look::Plain),
+            1,
+            (30, 3),
+        );
         let asked = ["Delete router, ", "with its logs? ", "[y/N] y"];
         assert_eq!(
             (plain(&drawn), drawn.cursor),
@@ -590,8 +747,32 @@ mod tests {
         let next = |text: &str| Next {
             text: text.into(),
             shown: text.into(),
+            about: String::new(),
         };
         assert_eq!(alike(&[next("şarj a"), next("şarj b")]), "şarj ");
         assert_eq!(alike(&[next("a"), next("b")]), "");
+    }
+
+    #[test]
+    fn offers_what_may_come() {
+        let next = |shown: &str, about: &str| Next {
+            text: shown.into(),
+            shown: shown.into(),
+            about: about.into(),
+        };
+        let told = |found: &[Next], width, height| {
+            let rows = offered(found, width, height);
+            rows.iter().map(Row::plain).collect::<Vec<_>>()
+        };
+        let two = [next("workers", "Their list"), next("worker", "One worker")];
+        let both = ["  workers   Their list", "  worker    One worker"];
+        assert_eq!(told(&two, 80, 40), both);
+        assert_eq!(told(&two, 19, 40)[0], "  workers   The...");
+        let many: Vec<Next> = (0..9).map(|n| next(&format!("n{n}"), "")).collect();
+        assert_eq!(told(&many, 80, 40).len(), OFFERED + 1);
+        assert_eq!(told(&many, 80, 40)[OFFERED], "  ... and 3 more");
+        /* A low terminal has little room, or none */
+        assert_eq!(told(&many, 80, 8).len(), 3);
+        assert!(told(&many, 80, 3).is_empty());
     }
 }

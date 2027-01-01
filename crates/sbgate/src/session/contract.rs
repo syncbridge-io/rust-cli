@@ -10,7 +10,7 @@ use sbcommon::update::how_to;
 /// The contracts this sbgate knows. What changes in a later one is asked by
 /// the engine's own number, the older way kept beside it
 const OLDEST: u64 = 1;
-const NEWEST: u64 = 1;
+const NEWEST: u64 = 2;
 
 /// Asked with no sign-in: before a password is
 pub fn check(api: &Api, name: &str) -> Result<()> {

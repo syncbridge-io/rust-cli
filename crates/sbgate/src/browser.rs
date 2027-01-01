@@ -93,8 +93,9 @@ impl Place {
         })
     }
 
-    /// Opens the browser and waits for what it comes back with
-    pub fn sign_in(&self, out: &Out, stop: fn() -> bool) -> Result<Given> {
+    /// Opens the browser and waits for what it comes back with. `asks_who`:
+    /// though the browser is signed in already, as one it may not be now
+    pub fn sign_in(&self, out: &Out, asks_who: bool, stop: fn() -> bool) -> Result<Given> {
         let failed = |e: io::Error| Failure::failed(format!("The sign-in could not begin: {e}"));
         let (verifier, state) = (random()?, random()?);
         let door = TcpListener::bind("127.0.0.1:0").map_err(failed)?;
@@ -114,7 +115,10 @@ impl Place {
         ];
         let fields = fields.map(|(name, value)| format!("{name}={}", encode(value)));
         let join = if self.page.contains('?') { '&' } else { '?' };
-        let page = format!("{}{join}{}", self.page, fields.join("&"));
+        let mut page = format!("{}{join}{}", self.page, fields.join("&"));
+        if asks_who {
+            page.push_str("&prompt=login");
+        }
         out.note(&format!(
             "The sign-in goes on in your browser. If it does not open, go to:\n{page}\n\
              Without two-step verification, you are asked to set it up there. Waiting..."

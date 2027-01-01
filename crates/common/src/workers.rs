@@ -1,15 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::args::{Control, Which};
+use crate::columns::{Column, Need, Now, table};
 use crate::error::{Exit, Failure, Result};
 use crate::files::listed;
+use crate::ids;
 use crate::look::{Look, Row};
-use crate::output::{Out, text};
+use crate::output::{Out, size, text};
 use crate::pace::{paced, sleep};
-use crate::time::is_same;
+use crate::time::{is_same, lasted};
 
 /// How long a start or a stop is waited for
 const WAITED: Duration = Duration::from_secs(60);
@@ -33,30 +36,61 @@ pub fn name_of(worker: &Value) -> String {
     }
 }
 
-/// By its id, or by a name no other worker has
+/// By its id, by a name no other worker has, or by the beginning of its id that
+/// no other's has. A whole name goes before a part of an id: it goes on telling
+/// its worker, whatever ids others are given
 pub fn find(workers: &[Value], said: &str) -> Result<Value> {
     if let Some(w) = workers.iter().find(|w| text(w, "id") == said) {
         return Ok(w.clone());
     }
-    let named: Vec<_> = workers
-        .iter()
-        .filter(|w| text(w, "displayName").to_lowercase() == said.to_lowercase())
-        .collect();
-    match named[..] {
+    let those = |fits: &dyn Fn(&Value) -> bool| -> Vec<&Value> {
+        workers.iter().filter(|w| fits(w)).collect()
+    };
+    let named = those(&|w| text(w, "displayName").to_lowercase() == said.to_lowercase());
+    let (fit, told) = if named.is_empty() {
+        let begun = those(&|w| ids::begins(&text(w, "id"), said));
+        (begun, "workers have an id that begins with")
+    } else {
+        (named, "workers are named")
+    };
+    match fit[..] {
         [w] => Ok(w.clone()),
         [] => Err(Failure::failed(format!(
-            "No worker \"{said}\" (`worker list` tells them)"
+            "No worker \"{said}\" (`workers list` tells them){}",
+            ids::meant(workers.iter().map(|w| text(w, "displayName")), said)
         ))),
         _ => Err(Failure::usage(format!(
-            "{} workers are named \"{said}\". Give one's id:{}",
-            named.len(),
-            listed(&named, |w| format!(
-                "{}  {}",
+            "{} {told} \"{said}\". Give more of one's id:{}",
+            fit.len(),
+            listed(&fit, |w| format!(
+                "{}  {}  {}",
                 text(w, "id"),
+                name_of(w),
                 text(w, "appUri")
             ))
         ))),
     }
+}
+
+/// How many network connections and packet captures it asks an
+/// administrator for, and waits
+pub fn asking(w: &Value) -> (u64, u64) {
+    let captures = w["captures"]["waiting"].as_array().map_or(0, Vec::len);
+    (w["networkRequests"].as_u64().unwrap_or(0), captures as u64)
+}
+
+/// The same, in words
+pub fn asks_of(w: &Value) -> String {
+    let (network, captures) = asking(w);
+    [
+        (network, "network connection"),
+        (captures, "packet capture"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}{}", if n == 1 { "" } else { "s" }))
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 /// One worker: its state, its components
@@ -111,6 +145,7 @@ pub fn tell(out: &Out, w: &Value) {
                 v => format!("for its configuration to be carried to {v}"),
             },
         ),
+        ("Asks for", asks_of(w)),
         (
             "Runs with",
             match text(w, "otherEngineVersion") {
@@ -185,6 +220,68 @@ pub fn problem_of(w: &Value) -> String {
 }
 
 /* ------------------------- start, stop, restart ------------------------- */
+
+/// The list of them, in so wide a terminal. `uses`: what each uses of the
+/// machine, by its `id`, where it is known
+pub fn told(workers: &[Value], uses: &[Value], width: Option<usize>) -> Vec<Row> {
+    let runs = |w: &Value| RUNNING.contains(&text(w, "status").as_str());
+    let all = |of: &dyn Fn(&Value) -> String| workers.iter().map(of).collect::<Vec<_>>();
+    let used = |field: &'static str, tell: fn(f64) -> String| {
+        all(&|w| {
+            let its = uses.iter().find(|u| runs(w) && u["id"] == w["id"]);
+            let its = its.and_then(|u| u[field].as_f64());
+            its.map(tell).unwrap_or_default()
+        })
+    };
+    let now = Timestamp::now();
+    let version = |w: &Value| {
+        let newer = if w["updateAvailable"] == true {
+            " ↑"
+        } else {
+            ""
+        };
+        format!("{}{newer}", text(w, "version"))
+    };
+    let up = |w: &Value| {
+        let from = if runs(w) {
+            text(w, "startTime")
+        } else {
+            String::new()
+        };
+        lasted(&from, now)
+    };
+    let columns = vec![
+        Column::new("ID", Need::Always, all(&|w| text(w, "id"))),
+        Column::new("STATE", Need::Always, all(&|w| text(w, "status"))).looks(Look::of_state),
+        Column::new("NAME", Need::Always, all(&|w| text(w, "displayName"))).name(),
+        Column::new("GROUP", Need::Less(2), all(&|w| text(w, "group"))),
+        Column::new("CPU", Need::More(2), used("cpu", |n| format!("{n:.1}%"))).number(),
+        Column::new("MEMORY", Need::More(1), used("memory", size)).number(),
+        Column::new("UP", Need::Less(1), all(&up)).number(),
+        Column::new("VERSION", Need::Less(3), all(&version)),
+        Column::new("APP", Need::Less(4), all(&|w| text(w, "appUri"))),
+    ];
+    table(columns, "NOW", workers.iter().map(now_of).collect(), width)
+}
+
+/// What is wrong with it; else what it does, in its own words
+fn now_of(w: &Value) -> Now {
+    let problem = problem_of(w);
+    let goes_well = matches!(
+        text(w, "status").as_str(),
+        "starting" | "started" | "stopping" | "initializing"
+    );
+    if !goes_well && !problem.is_empty() {
+        return Now::Wrong(problem);
+    }
+    let does = [&w["glance"], &w["activity"]].map(|of| text(of, "text"));
+    let does: Vec<_> = does.into_iter().filter(|t| !t.is_empty()).collect();
+    if goes_well && !does.is_empty() {
+        Now::Does(does.join(" · "))
+    } else {
+        Now::Does(problem)
+    }
+}
 
 /// A worker asked to start, stop or restart, until it has
 struct Watch {
@@ -296,6 +393,43 @@ pub trait Reach {
     }
 }
 
+/// Those of the groups told, or all of them. A group is said whole: one that
+/// is not there is refused, before any worker is touched
+pub fn within(workers: Vec<Value>, which: &Which) -> Result<Vec<Value>> {
+    if which.all {
+        return Ok(workers);
+    }
+    let there: BTreeSet<String> = workers.iter().map(|w| text(w, "group")).collect();
+    let mut groups = vec![];
+    for said in &which.group {
+        let low = said.to_lowercase();
+        let alike: Vec<_> = there
+            .iter()
+            .filter(|g| !g.is_empty() && g.to_lowercase() == low)
+            .collect();
+        let group = match alike[..] {
+            _ if !said.is_empty() && there.contains(said) => said,
+            [one] => one,
+            [] => {
+                return Err(Failure::failed(format!(
+                    "No group \"{said}\" (`workers list` tells them){}",
+                    ids::meant(there.iter().cloned(), said)
+                )));
+            }
+            _ => {
+                return Err(Failure::usage(format!(
+                    "{} groups are named \"{said}\": write it as it is",
+                    alike.len()
+                )));
+            }
+        };
+        groups.push(group.clone());
+    }
+    let mut workers = workers;
+    workers.retain(|w| groups.contains(&text(w, "group")));
+    Ok(workers)
+}
+
 /// Those a command is for; none when it was asked, and not wanted
 pub fn chosen(
     out: &Out,
@@ -305,8 +439,8 @@ pub fn chosen(
     host: &str,
     confirm: &dyn Fn(&str) -> Result<bool>,
 ) -> Result<Option<Vec<Value>>> {
-    let chosen = if which.all {
-        let these: Vec<Value> = workers
+    let chosen = if which.is_wide() {
+        let these: Vec<Value> = within(workers, which)?
             .into_iter()
             .filter(|w| {
                 let status = text(w, "status");
@@ -324,8 +458,15 @@ pub fn chosen(
             Control::Stop => Some("Stop"),
             Control::Restart => Some("Restart"),
         };
+        let of = if which.all {
+            String::new()
+        } else {
+            let of: BTreeSet<String> = these.iter().map(|w| text(w, "group")).collect();
+            let of: Vec<_> = of.into_iter().collect();
+            format!(" of {}", of.join(", "))
+        };
         if let Some(ask) = ask.filter(|_| !these.is_empty())
-            && !confirm(&format!("{ask} {} on {}?", counted(these.len()), host))?
+            && !confirm(&format!("{ask} {}{of} on {host}?", counted(these.len())))?
         {
             return Ok(None);
         }
@@ -490,4 +631,57 @@ fn names(watched: &[Watch]) -> String {
 
 fn look(host: &impl Reach, watched: &[Watch]) -> Result<Vec<Value>> {
     host.look(&watched.iter().map(|w| w.id.as_str()).collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn finds_one_and_never_one_of_several() {
+        let worker = |id: &str, name: &str| json!({ "id": id, "displayName": name });
+        let all = [
+            worker("3f9a01bc22de", "router"),
+            worker("3f9b77aa0011", "Lab sender"),
+            worker("c0de00112233", "3f9b"),
+            worker("beef00112233", "twin"),
+            worker("beaa00112233", "Twin"),
+            worker("ab", "short"),
+        ];
+        let at = |said: &str| {
+            let found = find(&all, said).map_err(|e| (e.exit, e.message));
+            found.map(|w| text(&w, "id"))
+        };
+        let is = |id: &str| Ok(id.to_owned());
+        assert_eq!(at("3f9a01bc22de"), is("3f9a01bc22de"));
+        assert_eq!(at("3f9a"), is("3f9a01bc22de"));
+        assert_eq!(at("C0D"), is("c0de00112233"));
+        assert_eq!(at("bee"), is("beef00112233"));
+        assert_eq!(at("lab SENDER"), is("3f9b77aa0011"));
+        assert_eq!(at("ab"), is("ab"));
+        /* A whole name, though another's id begins so */
+        assert_eq!(at("3f9b"), is("c0de00112233"));
+        assert_eq!(at("3f9b7"), is("3f9b77aa0011"));
+        /* Too short, from the middle, a part of a name, and nothing */
+        for none in ["c0", "9a0", "rout", "", "3f9a01bc22de0"] {
+            assert_eq!(at(none).unwrap_err().0, Exit::Failed, "{none}");
+        }
+        /* A part of a name is told, and not taken */
+        let (_, told) = at("rout").unwrap_err();
+        assert!(told.ends_with("Did you mean router?"), "{told}");
+        let (exit, told) = at("3f9").unwrap_err();
+        assert_eq!(exit, Exit::Usage);
+        assert!(
+            told.starts_with("2 workers have an id that begins with \"3f9\""),
+            "{told}"
+        );
+        assert!(
+            told.contains("3f9a01bc22de  router") && told.contains("Lab sender"),
+            "{told}"
+        );
+        let (exit, told) = at("twin").unwrap_err();
+        assert_eq!(exit, Exit::Usage);
+        assert!(told.starts_with("2 workers are named"), "{told}");
+    }
 }

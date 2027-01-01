@@ -14,6 +14,7 @@ use crate::cli::{
 use sbcommon::api::{Api, Does, encode};
 use sbcommon::error::{Exit, Failure, Result};
 use sbcommon::files::{listed, path_of};
+use sbcommon::ids;
 use sbcommon::output::{Out, short, text};
 use sbcommon::secrets::{ask_secret, read_secret};
 
@@ -78,25 +79,30 @@ fn name_of(place: &Value) -> String {
     }
 }
 
-/// By its id or its whole name, and never one of several
+/// By its id, its whole name, or the beginning of its id or of the id's last
+/// group, and never one of several. A whole name goes before a part of an id
 fn find<'a>(all: &'a [Value], kind: &str, said: &str) -> Result<&'a Value> {
     let same = |a: String| a.to_lowercase() == said.to_lowercase();
     if let Some(one) = all.iter().find(|p| same(text(p, "id"))) {
         return Ok(one);
     }
-    let named: Vec<_> = all
-        .iter()
-        .filter(|p| same(text(p, "name")) || same(name_of(p)))
-        .collect();
-    match named[..] {
+    let those = |fits: &dyn Fn(&Value) -> bool| -> Vec<&'a Value> {
+        all.iter().filter(|p| fits(p)).collect()
+    };
+    let mut fit = those(&|p| same(text(p, "name")) || same(name_of(p)));
+    if fit.is_empty() {
+        fit = those(&|p| ids::begins(&text(p, "id"), said));
+    }
+    match fit[..] {
         [one] => Ok(one),
         [] => Err(Failure::failed(format!(
-            "The token reaches no {kind} \"{said}\" (sbconsole {kind} list)"
+            "The token reaches no {kind} \"{said}\" (sbconsole {kind} list){}",
+            ids::meant(all.iter().map(name_of), said)
         ))),
         _ => Err(Failure::usage(format!(
-            "{} {kind}s are named \"{said}\". Give one of:{}",
-            named.len(),
-            listed(&named, |p| format!("{}  {}", name_of(p), text(p, "id")))
+            "{} {kind}s fit \"{said}\". Give one of:{}",
+            fit.len(),
+            listed(&fit, |p| format!("{}  {}", name_of(p), text(p, "id")))
         ))),
     }
 }
@@ -124,10 +130,14 @@ fn list(ctx: &Context, kind: &str) -> Result<Exit> {
     }
     let rows: Vec<Vec<String>> = all
         .iter()
-        .map(|p| vec![name_of(p), text(p, "displayName"), may(p)])
+        .map(|p| {
+            let id = text(p, "id");
+            let short = ids::short(&id).to_owned();
+            vec![name_of(p), text(p, "displayName"), may(p), short]
+        })
         .collect();
     out.table(
-        &[&kind.to_uppercase(), "DISPLAY NAME", "THE TOKEN MAY"],
+        &[&kind.to_uppercase(), "DISPLAY NAME", "THE TOKEN MAY", "ID"],
         &rows,
     );
     Ok(Exit::Done)

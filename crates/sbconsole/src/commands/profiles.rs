@@ -23,17 +23,17 @@ pub fn run(ctx: &Context, action: ProfileAction) -> Result<Exit> {
             })
         }
         ProfileAction::Set { worker, file } => {
-            let (profile, revision) = changed(&file, &worker)?;
+            let made = changed(&file, &worker)?;
             let host = ctx.host()?;
             let w = find_on(&host, &worker)?;
-            let sent = Value::Object(profile);
+            let sent = Value::Object(made.profile);
             let told = host
                 .api
                 .call(
                     Does::Change,
                     Method::PUT,
                     &path_of(&host, &w, "/profile"),
-                    &[("revision", revision)],
+                    &[("revision", made.revision)],
                     Some(&sent),
                 )
                 .map_err(|e| refused(e, &worker))?;

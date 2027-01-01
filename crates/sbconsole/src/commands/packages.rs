@@ -1,6 +1,7 @@
 use super::Context;
 use crate::cli::PackageAction;
 use sbcommon::error::{Exit, Result};
+use sbcommon::look;
 use sbcommon::pace::sleep;
 use sbcommon::packages::{Place, install, is_name, list, plan, remove, wanted};
 
@@ -25,7 +26,7 @@ pub fn run(ctx: &Context, action: PackageAction) -> Result<Exit> {
         },
     };
     match action {
-        PackageAction::List => list(out, &place, None),
+        PackageAction::List(like) => list(out, &place, &like, None, look::width()),
         PackageAction::Install(args) => {
             let what = wanted(&args.package);
             if args.how.plan {

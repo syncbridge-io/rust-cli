@@ -21,6 +21,7 @@ const REBOOTED: Duration = Duration::from_secs(10 * 60);
 pub fn run(ctx: &Context, action: SystemCommand) -> Result<Exit> {
     let out = &ctx.out;
     match action {
+        SystemCommand::Version { action } => versions::run(ctx, action),
         SystemCommand::Shared(SystemAction::Update {
             version,
             plan,

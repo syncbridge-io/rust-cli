@@ -8,15 +8,16 @@ use crossterm::terminal::size as screen_size;
 use serde_json::{Value, json};
 use ureq::http::Method;
 
-use super::Session;
-use super::dashboard::{Pressed, Screen, bar, foot, line_chart, paint, pressed};
-use super::prompt::SystemDo;
+use super::dashboard::{Pressed, Screen, bar, head, line_chart, moved, paint, pressed, scroll};
+use super::prompt::{SystemDo, SystemLogDo};
+use super::{Session, interrupted, terminal};
 use sbcommon::api::Does;
 use sbcommon::args::SystemAction;
 use sbcommon::error::{Exit, Failure, Result};
 use sbcommon::look::{Look, Row};
 use sbcommon::output::{size, table, text};
 use sbcommon::pace::paced;
+use sbcommon::sheet;
 use sbcommon::time::is_same;
 use sbcommon::workers::{Reach, name_of};
 
@@ -27,6 +28,10 @@ const EACH: Duration = Duration::from_secs(5);
 /// The last hour's
 const KEPT: usize = 720;
 const CHART: usize = 40;
+/// A narrower one tells nothing
+const LEAST_CHART: usize = 10;
+/// What stands before each, with its name
+const NAMED: usize = 13;
 /// It closes in half a minute at most, and starts again
 const RESTARTED: Duration = Duration::from_secs(3 * 60);
 /// The live connection comes back soon after
@@ -38,7 +43,7 @@ impl Session {
     pub fn system(&self, action: SystemDo) -> Result<Exit> {
         match action {
             SystemDo::Show => self.machine(),
-            SystemDo::Follow => {
+            SystemDo::Live => {
                 if self.out.json || !io::stdout().is_terminal() || !self.person {
                     return self.machine();
                 }
@@ -57,6 +62,14 @@ impl Session {
                 no_wait,
             }) => self.versions(|v| v.system_update(&version, plan, no_wait)),
             SystemDo::Reboot => self.reboot(),
+            SystemDo::Log { action } => match action {
+                SystemLogDo::Show(pick) => self.log(&pick.into(), false, &interrupted),
+                SystemLogDo::Live(pick) => self.follow(pick.into()),
+                SystemLogDo::Clear { all: true } => self.clear_all_logs(),
+                SystemLogDo::Clear { all: false } => self.clear_log(None, None),
+                SystemLogDo::Channel { action } => self.own_channel(action),
+            },
+            SystemDo::Version { action } => self.version(action),
         }
     }
 
@@ -67,11 +80,15 @@ impl Session {
             .call(Does::Read, Method::GET, RESOURCES, &since, None)
     }
 
+    /// None of its readings of before: they are many
+    pub fn resources_now(&self) -> Result<Value> {
+        self.resources(u64::from(u32::MAX) * 1000)
+    }
+
     fn machine(&self) -> Result<Exit> {
         let out = &self.out;
         let mut general = self.api.get(GENERAL)?;
-        /* None of its readings of before: they are many */
-        let now = self.resources(u64::from(u32::MAX) * 1000)?;
+        let now = self.resources_now()?;
         if out.json {
             if let Some(general) = general.as_object_mut() {
                 general.remove("settings");
@@ -100,6 +117,30 @@ impl Session {
         ]);
         for row in self.used(&now, &[]) {
             out.row(&row.trimmed());
+        }
+        Ok(Exit::Done)
+    }
+
+    /// One worker's share of it, and how it went
+    pub fn usage(&self, said: &str) -> Result<Exit> {
+        let w = self.find(said)?;
+        let query = [("worker", text(&w, "id"))];
+        let mut now = self
+            .api
+            .call(Does::Read, Method::GET, RESOURCES, &query, None)?;
+        let name = name_of(&w);
+        let its = now["workers"].get_mut(0).map(Value::take);
+        let its = its.ok_or_else(|| Failure::failed(format!("What {name} uses is not told")))?;
+        if self.out.json {
+            self.out.json(&its);
+            return Ok(Exit::Done);
+        }
+        let width = (terminal::is_on() && sheet::now().is_none()).then(terminal::width);
+        for row in shares(&its, width) {
+            self.out.row(&row.trimmed());
+        }
+        if its["running"] == false {
+            self.out.note(&format!("{name} does not run"));
         }
         Ok(Exit::Done)
     }
@@ -221,6 +262,7 @@ impl Session {
         let mut tried = Instant::now();
         let mut trouble: Option<String> = None;
         let mut stale = true;
+        let mut foot = vec![];
         let mut top = 0;
         loop {
             if tried.elapsed() >= paced(EACH) {
@@ -236,32 +278,32 @@ impl Session {
                     Err(e) => trouble = Some(e.message),
                 }
             }
-            if stale {
-                let (width, height) = screen_size().map_err(failed)?;
-                let (width, height) = (width as usize, height as usize);
-                let room = height.saturating_sub(3).max(1);
+            let (width, height) = screen_size().map_err(failed)?;
+            let (width, height) = (width as usize, height as usize);
+            let state = match &trouble {
+                Some(why) => {
+                    let told = format!("● not read, as it was last: {why}");
+                    Row::of(told, Look::Warning)
+                }
+                None => Row::of("the last hour's use beside each", Look::Dim),
+            };
+            let head = |keys: &[_]| head("System", state.clone(), &[], 0, keys, (width, height));
+            let told = self.foot(width, height);
+            let room = height.saturating_sub(head(&[]).len() + told.len()).max(1);
+            if stale || foot != told {
                 let rows = self.used(&now, &history);
                 top = top.min(rows.len().saturating_sub(room));
-                let head = Row::of(&self.name, Look::Head);
-                let head = match &trouble {
-                    Some(why) => {
-                        head.and(format!("  not read, as it was last: {why}"), Look::Warning)
-                    }
-                    None => head.and("  the last hour's use beside each", Look::Dim),
-                };
-                let mut page = vec![head, Row::default()];
+                let scroll = scroll(top, room, rows.len());
+                let mut keys: Vec<_> = scroll.as_deref().map(|s| ("↑↓", s)).into_iter().collect();
+                keys.push(("q", "close"));
+                let mut page = head(&keys);
                 page.extend(rows.iter().skip(top).take(room).cloned());
-                page.resize(height.saturating_sub(1).max(2), Row::default());
-                let more = if rows.len() > room {
-                    "   ↑↓ scroll"
-                } else {
-                    ""
-                };
-                page.push(foot(self, format!("q closes{more}")));
+                page.resize(height.saturating_sub(told.len()), Row::default());
+                page.extend(told.iter().cloned());
+                foot = told;
                 paint(&page, width, height).map_err(failed)?;
             }
-            let warned = self.console.as_ref().is_some_and(|c| c.notice().is_some());
-            stale = warned;
+            stale = false;
             let key = match pressed(self).map_err(failed)? {
                 Pressed::Nothing => continue,
                 Pressed::Other => {
@@ -276,9 +318,7 @@ impl Session {
                 KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(());
                 }
-                KeyCode::Down => top += 1,
-                KeyCode::Up => top = top.saturating_sub(1),
-                _ => {}
+                code => top = moved(top, room, code),
             }
         }
     }
@@ -392,13 +432,57 @@ impl Session {
     }
 }
 
+/// What a worker uses, each with its last hour where the terminal has room
+fn shares(its: &Value, width: Option<usize>) -> Vec<Row> {
+    let n = |field: &str| its[field].as_f64();
+    let history = its["history"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut rows = vec![];
+    let mut tell = |name: &str, words: String, fields: &[&'static str]| {
+        if words.is_empty() {
+            return;
+        }
+        rows.push((begin(name), words, fields.to_vec()));
+    };
+    let two = |one: (&str, &str), other: (&str, &str)| {
+        let told = [one, other].into_iter().filter_map(|(verb, field)| {
+            let rate = size(n(field)?);
+            Some(format!("{verb} {rate}/s"))
+        });
+        told.collect::<Vec<_>>().join(", ")
+    };
+    let cpu = n("cpu").map(|c| format!("{c:.1}%")).unwrap_or_default();
+    tell("Processor", cpu, &["cpu"]);
+    let memory = n("memory").map(size).unwrap_or_default();
+    tell("Memory", memory, &["memory"]);
+    let disk = two(("reads", "diskRead"), ("writes", "diskWrite"));
+    tell("Disk", disk, &["diskRead", "diskWrite"]);
+    let network = two(("takes in", "netIn"), ("sends", "netOut"));
+    tell("Network", network, &["netIn", "netOut"]);
+    tell("Processes", text(its, "processes"), &[]);
+    tell("Threads", text(its, "threads"), &[]);
+    tell("Open files", text(its, "openFiles"), &[]);
+    tell("Data", n("dataSize").map(size).unwrap_or_default(), &[]);
+    let words = rows.iter().map(|(_, words, _)| words.chars().count());
+    let column = words.max().unwrap_or(0) + 2;
+    let room = width.map_or(CHART, |w| w.saturating_sub(NAMED + column + 1).min(CHART));
+    let rows = rows.into_iter().map(|(name, words, fields)| {
+        if fields.is_empty() || room < LEAST_CHART {
+            return name.and(words, Look::Plain);
+        }
+        let chart = line_chart(&hour(history, &fields, room), room);
+        name.and(format!("{words:<column$}"), Look::Plain)
+            .and(chart, Look::Dim)
+    });
+    rows.collect()
+}
+
 fn begin(name: &str) -> Row {
     let name = if name.is_empty() {
         String::new()
     } else {
         format!("{name}:")
     };
-    Row::of(format!("{name:<13}"), Look::Dim)
+    Row::of(format!("{name:<NAMED$}"), Look::Dim)
 }
 
 /// The last hour in as many parts, the average of each: those with a reading.
@@ -434,6 +518,29 @@ fn take_history(history: &mut Vec<Value>, now: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_a_worker_s_share_within_the_terminal() {
+        let at = |n: u64| 1_798_000_000_000 + n * 5000;
+        let history: Vec<Value> = (0..720)
+            .map(|n| json!({ "at": at(n), "cpu": n % 90, "memory": n, "netIn": n, "diskRead": n }))
+            .collect();
+        let its = json!({ "cpu": 12.5, "memory": 1_234_567_890_u64, "netIn": 126_464.0,
+                          "netOut": 126_464.0, "diskRead": 126_464.0, "diskWrite": 126_464.0,
+                          "processes": 12, "threads": 140, "history": history });
+        for width in [120, 100, 80, 70, 60, 50] {
+            let rows = shares(&its, Some(width));
+            for row in &rows {
+                let row = row.plain();
+                assert!(row.chars().count() <= width, "{width}: {row}");
+            }
+            assert_eq!(rows[0].plain().contains('█'), width >= 70, "{width}");
+        }
+        assert!(shares(&its, None)[0].plain().contains('█'));
+        /* All that is always told */
+        let least = shares(&json!({ "id": "a1", "running": true }), Some(80));
+        assert!(least.is_empty());
+    }
 
     #[test]
     fn draws_the_whole_hour() {

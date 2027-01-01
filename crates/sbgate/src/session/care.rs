@@ -14,7 +14,7 @@ use sbcommon::error::{Exit, Failure, Result};
 use sbcommon::output::text;
 use sbcommon::pace::paced;
 use sbcommon::time::is_same;
-use sbcommon::workers::{RUNNING, Reach, find, name_of, state_told};
+use sbcommon::workers::{RUNNING, Reach, find, name_of, state_told, within};
 
 /// Packages are downloaded: it may take minutes
 const WAITED: Duration = Duration::from_secs(10 * 60);
@@ -124,8 +124,12 @@ impl Session {
         let out = &self.out;
         let workers = list_of(self.api.get("/workers")?)?;
         let mut these: Vec<Value> = vec![];
-        if which.all {
-            these.extend(workers.into_iter().filter(|w| care.needless(w).is_none()));
+        if which.is_wide() {
+            these.extend(
+                within(workers, which)?
+                    .into_iter()
+                    .filter(|w| care.needless(w).is_none()),
+            );
         } else {
             /* All found before any is touched */
             for said in &which.names {
@@ -143,7 +147,7 @@ impl Session {
             });
         }
         if these.is_empty() {
-            if which.all {
+            if which.is_wide() {
                 out.tell("No worker needs it");
             }
             if out.json {
@@ -176,7 +180,7 @@ impl Session {
             Care::Reinstall => self.confirm(&format!(
                 "Install the packages of {names} anew, the newest their ranges allow?{stops}"
             )),
-            Care::Update if which.all && run => {
+            Care::Update if which.is_wide() && run => {
                 self.confirm(&format!("Update the packages of {names}?{stops}"))
             }
             _ => Ok(true),

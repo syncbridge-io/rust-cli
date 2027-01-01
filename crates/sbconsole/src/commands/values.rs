@@ -11,6 +11,7 @@ use sbcommon::api::{Api, Does, encode, list_of};
 use sbcommon::args::{SecretAction, VariableAction};
 use sbcommon::error::{Exit, Failure, Result};
 use sbcommon::files::path_of;
+use sbcommon::narrow::ValuesLike;
 use sbcommon::output::{short, text};
 use sbcommon::secrets::{ask_secret, read_secret};
 
@@ -57,7 +58,7 @@ pub fn variables(ctx: &Context, workspace: Option<String>, action: VariableActio
     let whose = Whose::of(ctx, workspace)?;
     let all = || whose.api.list(&whose.path("/variables"), &[]);
     match action {
-        VariableAction::List => list(ctx, all()?, "variables"),
+        VariableAction::List(like) => list(ctx, all()?, "variables", &like),
         VariableAction::Show { name } => {
             let found = one(all()?, "variable", &name)?;
             if out.json {
@@ -81,7 +82,7 @@ pub fn secrets(ctx: &Context, workspace: Option<String>, action: SecretAction) -
     let mut told = whose.api.get(&whose.path("/secrets"))?;
     let all = list_of(told["items"].take())?;
     match action {
-        SecretAction::List => list(ctx, all, "secrets"),
+        SecretAction::List(like) => list(ctx, all, "secrets", &like),
         SecretAction::Set { name, file } => {
             if !whose.of_workspace && text(&told, "publicKey").is_empty() {
                 return Err(Failure::failed(format!(
@@ -135,14 +136,18 @@ fn put_for_workspace(
     put(ctx, whose, "secrets", name, &body)
 }
 
-fn list(ctx: &Context, all: Vec<Value>, many: &str) -> Result<Exit> {
+fn list(ctx: &Context, all: Vec<Value>, many: &str, like: &ValuesLike) -> Result<Exit> {
     let out = &ctx.out;
+    let some = !all.is_empty();
+    let all = like.of(out, all, many);
     if out.json {
         out.json(&Value::Array(all));
         return Ok(Exit::Done);
     }
     if all.is_empty() {
-        out.line(&format!("No {many}"));
+        if !some {
+            out.line(&format!("No {many}"));
+        }
         return Ok(Exit::Done);
     }
     let rows: Vec<Vec<String>> = all

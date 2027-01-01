@@ -1,5 +1,6 @@
 //! `sbgate` against a stand-in for an engine: its sign-in, its
 //! operations and its live socket on one address, all made up
+mod owned;
 mod through_console;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -26,6 +27,11 @@ trait Engine: Send + 'static {
     /// A whole answer of its own, with its status, for what is told in a body
     fn sent(&mut self, _line: &str, _body: &Value) -> Option<(&'static str, Value)> {
         None
+    }
+
+    /// Whether its answer waits still
+    fn holds(&self, _line: &str) -> bool {
+        false
     }
 
     fn http(&mut self, _line: &str) -> Value {
@@ -314,10 +320,15 @@ fn serve(
             json!({ "errors": [{ "message": "Wrong user or password" }] }),
         ),
         _ => {
-            let mut engine = engine.lock().unwrap();
-            let (status, answer) = engine
-                .sent(&line, &body)
-                .unwrap_or_else(|| ("200 OK", json!({ "payload": engine.http(&line) })));
+            let (status, answer) = {
+                let mut engine = engine.lock().unwrap();
+                engine
+                    .sent(&line, &body)
+                    .unwrap_or_else(|| ("200 OK", json!({ "payload": engine.http(&line) })))
+            };
+            while engine.lock().unwrap().holds(&line) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             (status, String::new(), answer)
         }
     };
@@ -444,13 +455,13 @@ fn plain(states: &[&'static str]) -> Stand {
 #[test]
 fn signs_in_and_out() {
     let stand = plain(&["started"]);
-    let ran = stand.run(&[], &["worker list", "exit", "worker show router"]);
+    let ran = stand.run(&[], &["workers list", "exit", "worker show router"]);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert!(
         ran.err.contains("as admin. Workers: 2, running: 1"),
         "{ran:?}"
     );
-    assert!(ran.out.contains("lab sender  needs-init"), "{ran:?}");
+    assert!(ran.out.contains("b2  needs-init  lab sender"), "{ran:?}");
     assert!(!format!("{ran:?}").contains(PASSWORD));
     let asked = stand.asked.lock().unwrap().clone();
     assert_eq!(asked[0], ("GET /auth/status".into(), String::new()));
@@ -463,7 +474,7 @@ fn signs_in_and_out() {
 #[test]
 fn goes_no_further_with_a_wrong_password() {
     let stand = plain(&["started"]);
-    let ran = stand.run_as("another", &[], &["worker list"]);
+    let ran = stand.run_as("another", &[], &["workers list"]);
     assert_eq!(ran.code, 4, "{ran:?}");
     assert!(ran.err.contains("Wrong user or password"));
     assert_eq!(stand.lines(), ["GET /auth/status", "POST /auth/login"]);
@@ -498,10 +509,10 @@ impl Engine for Later {
 #[test]
 fn asks_no_password_for_an_engine_it_does_not_know() {
     let stand = Stand::new(Later {
-        keeps: [2, 2],
+        keeps: [3, 3],
         looks: 0,
     });
-    let ran = stand.run(&[], &["worker list"]);
+    let ran = stand.run(&[], &["workers list"]);
     assert!(
         ran.code == 1 && ran.err.contains("`sbgate upgrade` installs a newer one"),
         "{ran:?}"
@@ -509,20 +520,20 @@ fn asks_no_password_for_an_engine_it_does_not_know() {
     assert_eq!(stand.lines(), ["GET /auth/status"]);
     /* A newer one that keeps what sbgate knows */
     let stand = Stand::new(Later {
-        keeps: [1, 1],
+        keeps: [2, 2],
         looks: 0,
     });
-    assert_eq!(stand.run(&[], &["worker list"]).code, 0);
+    assert_eq!(stand.run(&[], &["workers list"]).code, 0);
 }
 
 /// As after a switch of its version: looked at before the next command
 #[test]
 fn leaves_an_engine_that_came_back_too_new() {
     let stand = Stand::new(Later {
-        keeps: [1, 2],
+        keeps: [2, 3],
         looks: 0,
     });
-    let ran = stand.run(&[], &["log follow router", "worker list"]);
+    let ran = stand.run(&[], &["worker log live router", "workers list"]);
     assert!(
         ran.code == 1 && ran.err.contains("`sbgate upgrade` installs a newer one"),
         "{ran:?}"
@@ -559,17 +570,18 @@ fn shows_and_helps() {
     let stand = plain(&["started"]);
     let lines = [
         "help",
-        "help log show",
+        "help worker log show",
+        "help worker restart",
         "worker show router",
-        "dashboard show router",
+        "worker dashboard show router",
     ];
     let ran = stand.run(&[], &lines);
     assert_eq!(ran.code, 0, "{ran:?}");
     for told in [
-        "worker restart <worker>...",
-        "--since <TIME>",
+        "workers       list | live | template | create | start | stop | ",
+        "--since <time>",
         "  in: started",
-        "log follow <worker>",
+        "  worker restart <worker> [options]\n",
         "● Up",
     ] {
         assert!(ran.out.contains(told), "{told}: {ran:?}");
@@ -585,7 +597,7 @@ fn goes_on_after_a_wrong_line() {
         "worker show nope",
         "worker show \"rou",
         &format!("worker show {token}"),
-        "worker list",
+        "workers list",
     ];
     let ran = stand.run(&[], &lines);
     assert_eq!(ran.code, 2, "the worst of them: {ran:?}");
@@ -699,7 +711,7 @@ impl Engine for Logs {
 #[test]
 fn follows_a_log_over_a_lost_connection() {
     let stand = Stand::new(Logs { listened: 0 });
-    let ran = stand.run(&[], &["log follow router --level warn"]);
+    let ran = stand.run(&[], &["worker log live router --level warn"]);
     let said: Vec<_> = ran
         .out
         .lines()
@@ -751,8 +763,60 @@ impl Engine for Quiet {
 #[test]
 fn follows_from_the_time_told_alone() {
     let stand = Stand::new(Quiet);
-    let ran = stand.run(&[], &["log follow router --since 1s"]);
+    let ran = stand.run(&[], &["worker log live router --since 1s"]);
     assert_eq!(ran.out, "2999-01-01 00:00:00 INFO  new\n", "{ran:?}");
+    /* Beside a command line alone is there one to end */
+    let ran = Stand::new(Quiet).run(&[], &["live off"]);
+    assert!(
+        ran.code == 0 && ran.err.contains("No log is live"),
+        "{ran:?}"
+    );
+}
+
+#[test]
+fn writes_an_answer_to_a_file() {
+    let (json, log) = (File::new("a.JSON", "old"), File::new("a b.log", "old\n"));
+    let read = |f: &File| std::fs::read_to_string(&f.0).unwrap();
+    let to = |line: &str, f: &File| format!("{line} \"{}\"", f.0.display());
+    let run = |options: &[&str], line: &str| Stand::new(Quiet).run(options, &[line]);
+
+    /* What is there is not lost unasked, nor for what fails or changes something */
+    let ran = run(&[], &to("workers list >", &json));
+    assert!(
+        ran.code == 2 && ran.err.contains("is there already"),
+        "{ran:?}"
+    );
+    for (line, why) in [
+        ("worker show nope >", "nope"),
+        ("worker stop router >", "Nothing was done"),
+        ("workers list a b --nope >", "--nope"),
+        ("system live >", "`system show` is"),
+    ] {
+        let ran = run(&["--yes"], &to(line, &json));
+        assert!(ran.code != 0 && ran.err.contains(why), "{line}: {ran:?}");
+    }
+    assert_eq!(read(&json), "old");
+
+    let ran = run(&["--yes"], &to("workers list >", &json));
+    assert!(ran.code == 0 && ran.out.is_empty(), "{ran:?}");
+    assert!(ran.err.contains("lines written"), "{ran:?}");
+    let told: Value = serde_json::from_str(&read(&json)).unwrap();
+    assert_eq!(told[0]["displayName"], "router");
+
+    let ran = run(&[], &to("workers list >>", &log));
+    assert!(ran.code == 0 && ran.out.is_empty(), "{ran:?}");
+    let told = read(&log);
+    assert!(
+        told.starts_with("old\nID ") && told.contains("router"),
+        "{told}"
+    );
+    /* As it comes */
+    let ran = run(&["--yes"], &to("worker log live router --since 1s >", &log));
+    assert!(
+        ran.out.is_empty() && ran.err.contains("1 line written"),
+        "{ran:?}"
+    );
+    assert_eq!(read(&log), "2999-01-01 00:00:00 INFO  new\n");
 }
 
 /// The store in UTC and with no colours, the socket in a zone and with them
@@ -778,7 +842,7 @@ impl Engine for TwoForms {
 #[test]
 fn knows_a_record_in_either_form() {
     let stand = Stand::new(TwoForms);
-    let ran = stand.run(&[], &["log follow router"]);
+    let ran = stand.run(&[], &["worker log live router"]);
     assert_eq!(ran.out, "2026-12-27 10:00:01 INFO  one\n", "{ran:?}");
 }
 
@@ -788,7 +852,13 @@ fn colors_no_answer_to_a_program() {
     let stand = Stand::new(Quiet);
     let ran = stand.run(
         &[],
-        &["worker list", "help", "help log show", "log -h", "nothing"],
+        &[
+            "workers list",
+            "help",
+            "help worker log show",
+            "log -h",
+            "nothing",
+        ],
     );
     assert!(ran.out.contains("started") && ran.err.contains("'nothing'"));
     assert!(
@@ -806,6 +876,10 @@ impl Engine for Changing {
             let body = json!({ "id": "a1", "path": path, "status": status, "statusMessage": "" });
             Then::Event("workers/status-change", body)
         };
+        let asks = |n: u64| {
+            let body = json!({ "id": "a1", "status": "stopped", "networkRequests": n });
+            Then::Event("workers/update", body)
+        };
         match event {
             "workers/listen" => (
                 some(),
@@ -815,6 +889,9 @@ impl Engine for Changing {
                     change("/", "unhealthy"),
                     change("/", "stopping"),
                     change("/", "stopped"),
+                    asks(1),
+                    asks(1),
+                    asks(0),
                     Then::Event("workers/remove", json!("b2")),
                     Then::Event(
                         "workers/create",
@@ -835,7 +912,7 @@ impl Engine for Changing {
 #[test]
 fn tells_what_changes() {
     let stand = Stand::new(Changing);
-    let ran = stand.run(&[], &["log show router", "worker list"]);
+    let ran = stand.run(&[], &["worker log show router", "workers list"]);
     assert_eq!(ran.code, 0, "{ran:?}");
     let told: Vec<_> = ran
         .err
@@ -848,6 +925,7 @@ fn tells_what_changes() {
         [
             "router: stopping",
             "router: stopped",
+            "router: waits for approval of 1 network connection",
             "lab sender: removed",
             "new one: a new worker"
         ],
@@ -860,6 +938,185 @@ fn tells_what_changes() {
     assert!(!format!("{}{}", ran.out, ran.err).contains('\u{1b}'));
 }
 
+/// Ids as an engine gives them
+struct Alike;
+
+impl Alike {
+    fn all() -> Value {
+        json!([
+            worker("3f9a01bc22de", "router", "stopped"),
+            worker("3f9b77aa0011", "archive", "stopped"),
+            worker("c0de00112233", "sender", "stopped"),
+        ])
+    }
+}
+
+impl Engine for Alike {
+    fn http(&mut self, line: &str) -> Value {
+        match line {
+            "GET /workers" => Self::all(),
+            _ => worker("c0de00112233", "sender", "started"),
+        }
+    }
+
+    fn asked(&mut self, event: &str, _: &[Value]) -> (Value, Vec<Then>) {
+        match event {
+            "workers/listen" => (Self::all(), vec![]),
+            _ => (Value::Null, vec![]),
+        }
+    }
+}
+
+/// Workers that do all sorts, and what each uses
+fn crowd() -> Value {
+    let mut all = json!([
+        worker("3f9a01bc22de", "hl7-router", "started"),
+        worker(
+            "9b08aae2b2f6",
+            "A listener of the monitors of all wards",
+            "started"
+        ),
+        worker("c41d77aa0912", "lab sender", "unhealthy"),
+        worker("d5e0f1a2b3c4", "archive", "stopped"),
+    ]);
+    all[0]["glance"] = json!({ "text": "12 beds" });
+    all[0]["updateAvailable"] = json!(true);
+    all[2]["statusMessage"] = json!("Port 2575 is in use by another program");
+    all[2]["glance"] = json!({ "text": "0 sent" });
+    for w in all.as_array_mut().unwrap() {
+        w["version"] = json!("1.4.0");
+        w["appUri"] = json!("@acme/hl7:Router");
+    }
+    all
+}
+
+fn used_by_crowd() -> Value {
+    json!({ "workers": [
+        { "id": "3f9a01bc22de", "cpu": 2.14, "memory": 155_189_248 },
+        { "id": "9b08aae2b2f6", "cpu": 12.5, "memory": 52_428_800 },
+        { "id": "d5e0f1a2b3c4", "cpu": 0, "memory": 0 }] })
+}
+
+/// None: this user may not see what is used
+struct Crowd(Option<Value>);
+
+impl Engine for Crowd {
+    fn sent(&mut self, line: &str, _: &Value) -> Option<(&'static str, Value)> {
+        if line == "GET /workers" {
+            /* It does another thing by now */
+            let mut now = crowd();
+            now[0]["glance"] = json!({ "text": "13 beds" });
+            return Some(("200 OK", json!({ "payload": now })));
+        }
+        let asked = line.starts_with("GET /settings/resources?since=");
+        let refused = (
+            "403 Forbidden",
+            json!({ "errors": [{ "message": "No permission" }] }),
+        );
+        asked.then(|| self.0.clone().map_or(refused, |used| ("200 OK", used)))
+    }
+
+    fn asked(&mut self, event: &str, _: &[Value]) -> (Value, Vec<Then>) {
+        match event {
+            "workers/listen" => (crowd(), vec![]),
+            _ => (Value::Null, vec![]),
+        }
+    }
+}
+
+#[test]
+fn lists_the_workers_with_what_they_use() {
+    let stand = Stand::new(Crowd(Some(used_by_crowd())));
+    let ran = stand.run(&[], &["workers list --sort memory"]);
+    let rows: Vec<Vec<&str>> = ran
+        .out
+        .lines()
+        .map(|l| {
+            l.split("  ")
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .collect()
+        })
+        .collect();
+    let head = [
+        "ID", "STATE", "NAME", "CPU", "MEMORY", "UP", "VERSION", "APP", "NOW",
+    ];
+    assert_eq!(rows[0], head, "{ran:?}");
+    let but_up = |row: &[&str]| [&row[..5], &row[6..]].concat().join("|");
+    assert_eq!(
+        but_up(&rows[1]),
+        "3f9a01bc22de|started|hl7-router|2.1%|148 MB|1.4.0 ↑|@acme/hl7:Router|13 beds"
+    );
+    assert_eq!(rows[2][3], "12.5%", "{ran:?}");
+    /* What is wrong goes before what it does, and a stopped one uses nothing */
+    assert_eq!(rows[3][0], "d5e0f1a2b3c4", "{ran:?}");
+    assert_eq!(rows[3][3..], ["1.4.0", "@acme/hl7:Router"], "{ran:?}");
+    assert_eq!(
+        rows[4].last(),
+        Some(&"Port 2575 is in use by another program")
+    );
+
+    /* The engine's own answer, for which nothing more is asked */
+    let ran = stand.run(&["--json"], &["workers list"]);
+    let told: Value = serde_json::from_str(&ran.out).unwrap();
+    assert_eq!(told[0]["glance"]["text"], "13 beds");
+    assert_eq!(told[1]["displayName"], crowd()[1]["displayName"]);
+    assert_eq!(told.as_array().unwrap().len(), 4);
+    let asked = stand.lines();
+    let asked = asked.iter().filter(|l| l.contains("/resources"));
+    assert_eq!(asked.count(), 1);
+}
+
+#[test]
+fn lists_the_workers_though_what_they_use_is_not_told() {
+    let stand = Stand::new(Crowd(None));
+    let ran = stand.run(&[], &["workers list"]);
+    assert!(ran.code == 0 && ran.out.contains("hl7-router"), "{ran:?}");
+    assert!(
+        !ran.out.contains("CPU") && !ran.err.contains("use is"),
+        "{ran:?}"
+    );
+    let ran = stand.run(&[], &["workers list --sort cpu"]);
+    assert!(ran.code == 0 && ran.out.contains("hl7-router"), "{ran:?}");
+    assert!(ran.err.contains("What they use is not told"), "{ran:?}");
+}
+
+#[test]
+fn lists_those_one_looks_for() {
+    let stand = Stand::new(Alike);
+    let ran = stand.run(&[], &["workers list rout", "workers list --state started"]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(
+        ran.out.contains("router") && !ran.out.contains("archive"),
+        "{ran:?}"
+    );
+    assert!(ran.err.contains("1 of 3 workers"), "{ran:?}");
+    assert!(ran.err.contains("None of 3 workers fits"), "{ran:?}");
+}
+
+#[test]
+fn takes_the_beginning_of_an_id_and_never_one_of_several() {
+    let stand = Stand::new(Alike);
+    let ran = stand.run(
+        &[],
+        &[
+            "worker start c0d",
+            "worker start 3f9",
+            "worker start c0",
+            "worker start arch",
+        ],
+    );
+    assert_eq!(ran.code, 2, "{ran:?}");
+    assert!(ran.out.contains("sender: started"), "{ran:?}");
+    assert!(ran.err.contains("2 workers have an id"), "{ran:?}");
+    assert!(ran.err.contains("3f9b77aa0011  archive"), "{ran:?}");
+    assert!(ran.err.contains("No worker \"c0\""), "{ran:?}");
+    assert!(ran.err.contains("Did you mean archive?"), "{ran:?}");
+    let started = stand.lines();
+    let started: Vec<_> = started.iter().filter(|l| l.contains("/start")).collect();
+    assert_eq!(started, ["GET /worker@c0de00112233/start"]);
+}
+
 type Bodies = Arc<Mutex<Vec<(String, Value)>>>;
 
 /// Its configurations and packages; each body sent to it
@@ -867,6 +1124,8 @@ type Bodies = Arc<Mutex<Vec<(String, Value)>>>;
 struct Managed {
     bodies: Bodies,
     jobs: usize,
+    /// What it tells of the rows its worker added
+    rows: Value,
 }
 
 fn job(state: &str) -> Value {
@@ -881,7 +1140,8 @@ impl Engine for Managed {
             "GET /settings/extensions" => json!([
                 { "name": "@acme/hl7", "versions": [{ "version": "2.0.0" }], "workers": [],
                   "usedBy": [{ "id": "a1", "name": "router" }] },
-                { "name": "@syncbridge/builtins", "own": true, "versions": [{ "version": "2.6.1" }], "workers": [] }
+                { "name": "@syncbridge/builtins", "own": true, "versions": [{ "version": "2.6.1" }], "workers": [],
+                  "usedBy": [] }
             ]),
             "GET /settings/extensions/updates" => json!([
                 { "name": "@acme/hl7", "installed": "2.0.0", "version": "2.1.0", "newerMajor": "3.0.0" }
@@ -904,7 +1164,8 @@ impl Engine for Managed {
         }
         let plan = json!([{ "name": "@acme/hl7", "version": "2.1.0", "size": 2048 }]);
         Some(match line {
-            "PUT /worker@a1/profile?revision=r.1" => {
+            "PUT /worker@a1/profile?revision=r.1&workerRows=5"
+            | "PUT /worker@a1/profile?revision=r.1" => {
                 let mut saved = body.clone();
                 saved["settings"]["autostart"] = json!(false);
                 let errors =
@@ -937,6 +1198,7 @@ impl Engine for Managed {
             "workers/listen" => some(),
             "worker/listen" => json!({
                 "id": "a1", "status": "started", "revision": "r.1",
+                "workerRows": self.rows,
                 "profile": { "id": "a1", "appUri": "@acme/hl7:Router",
                              "settings": { "autostart": false }, "components": {} },
             }),
@@ -947,7 +1209,14 @@ impl Engine for Managed {
 }
 
 fn managed() -> (Stand, Bodies) {
-    let engine = Managed::default();
+    managed_with(json!({ "seq": 5, "rows": [] }))
+}
+
+fn managed_with(rows: Value) -> (Stand, Bodies) {
+    let engine = Managed {
+        rows,
+        ..Managed::default()
+    };
     let bodies = engine.bodies.clone();
     (Stand::new(engine), bodies)
 }
@@ -959,10 +1228,10 @@ fn reads_a_configuration_and_puts_it_back_changed() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("hl7.json");
     let told = format!("\"{}\"", file.display());
-    let show = format!("profile show router --save {told}");
-    let set = format!("profile set router {told}");
+    let show = format!("worker profile show router --save {told}");
+    let set = format!("worker profile set router {told}");
 
-    let ran = stand.run(&[], &["profile show router", &show]);
+    let ran = stand.run(&[], &["worker profile show router", &show]);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert!(ran.out.contains("\"revision\": \"r.1\""), "{ran:?}");
     assert!(
@@ -988,7 +1257,9 @@ fn reads_a_configuration_and_puts_it_back_changed() {
     std::fs::write(&file, whole.to_string()).unwrap();
     let ran = stand.run(&[], &[&set]);
     assert_eq!(ran.code, 0, "{ran:?}");
-    assert_eq!(bodies.lock().unwrap().last().unwrap().1, whole["profile"]);
+    let sent = bodies.lock().unwrap().last().cloned().unwrap();
+    assert!(sent.0.ends_with("&workerRows=5"), "{}", sent.0);
+    assert_eq!(sent.1, whole["profile"]);
     assert!(ran.out.contains("router: configuration changed"), "{ran:?}");
     assert!(ran.out.contains("waits for a restart"), "{ran:?}");
     assert!(
@@ -1000,15 +1271,45 @@ fn reads_a_configuration_and_puts_it_back_changed() {
         "{ran:?}"
     );
 
+    /* Of before it was told: what the worker added since would be lost */
+    let before = bodies.lock().unwrap().len();
+    let rows = whole.as_object_mut().unwrap().remove("workerRows").unwrap();
+    assert_eq!(rows, 5);
+    std::fs::write(&file, whole.to_string()).unwrap();
+    let ran = stand.run(&[], &[&set]);
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert!(ran.err.contains("rows its worker added"), "{ran:?}");
+    assert_eq!(bodies.lock().unwrap().len(), before);
+
+    whole["workerRows"] = rows;
     whole["revision"] = json!("r.0");
     std::fs::write(&file, whole.to_string()).unwrap();
     let ran = stand.run(&[], &[&set]);
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(ran.code, 1, "{ran:?}");
     assert!(
-        ran.err.contains("read it again with `profile show router`"),
+        ran.err
+            .contains("read it again with `worker profile show router`"),
         "{ran:?}"
     );
+}
+
+/// To an engine that tells no rows, and to one whose worker added none
+#[test]
+fn puts_back_a_configuration_with_no_rows_told() {
+    let file = std::env::temp_dir().join(format!("sbgate rows {}", std::process::id()));
+    let whole = json!({ "revision": "r.1", "profile": { "appUri": "@acme/hl7:Router" } });
+    std::fs::write(&file, whole.to_string()).unwrap();
+    let set = format!("worker profile set router \"{}\"", file.display());
+    for rows in [Value::Null, json!({ "seq": 0, "rows": [] })] {
+        let (stand, bodies) = managed_with(rows);
+        let ran = stand.run(&[], &[&set]);
+        assert!(ran.out.contains("configuration changed"), "{ran:?}");
+        let sent = bodies.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "PUT /worker@a1/profile?revision=r.1");
+    }
+    std::fs::remove_file(&file).unwrap();
 }
 
 /// It knows of no updates, and does not say why
@@ -1059,9 +1360,13 @@ fn lists_and_changes_packages() {
         .lines()
         .map(|l| l.split_whitespace().collect())
         .collect();
-    assert_eq!(rows[0], ["PACKAGE", "VERSIONS", "UPDATE", "WORKERS"]);
-    assert_eq!(rows[1], ["@acme/hl7", "2.0.0", "2.1.0", "router"]);
-    assert_eq!(rows[2], ["@syncbridge/builtins", "2.6.1"]);
+    assert_eq!(
+        rows[0],
+        ["PACKAGE", "VERSION", "UPDATE", "KIND", "USED", "BY"]
+    );
+    assert_eq!(rows[1], ["@acme/hl7", "2.0.0", "↑", "2.1.0", "1", "worker"]);
+    assert!(ran.err.contains("2 packages, 1 has an update"), "{ran:?}");
+    assert_eq!(rows[2][..3], ["@syncbridge/builtins", "2.6.1", "own"]);
 
     let last = || bodies.lock().unwrap().last().cloned().unwrap();
     let ran = stand.run(&[], &["package install @acme/hl7@^2"]);
@@ -1084,6 +1389,24 @@ fn lists_and_changes_packages() {
     assert_eq!(last().0, format!("{install}/update-all/plan"));
     stand.run(&[], &["package update --all"]);
     assert_eq!(last(), (format!("{install}/update-all"), json!({})));
+
+    let ran = stand.run(&[], &["package update --all --majors"]);
+    assert!(!ran.err.contains("3.0.0"), "{ran:?}");
+    let all = format!("{install}/update-all");
+    assert_eq!(last(), (all, json!({ "majors": true })));
+    let ran = stand.run(&[], &["package update @acme/hl7 --majors"]);
+    assert_eq!(ran.code, 2, "{ran:?}");
+    let ran = stand.run(&[], &["package show Router"]);
+    assert!(
+        ran.code == 1 && ran.err.contains("`package contents Router` finds it"),
+        "{ran:?}"
+    );
+    let ran = stand.run(&[], &["package list ROUTER"]);
+    assert!(ran.out.contains("@acme/hl7"), "{ran:?}");
+    assert!(
+        !ran.out.contains("builtins") && ran.err.contains("1 of 2 packages"),
+        "{ran:?}"
+    );
 
     let ran = stand.run(&[], &["package update @syncbridge/builtins"]);
     assert_eq!((ran.code, ran.out.as_str()), (0, "No updates\n"), "{ran:?}");
@@ -1263,8 +1586,8 @@ fn makes_and_deletes_workers() {
     let profile = json!({ "id": "a1", "appUri": "@acme/hl7:Router", "displayName": "copy" });
     let whole = json!({ "revision": "r.1", "profile": profile });
     let file = File::new("new.json", &whole.to_string());
-    let create = format!("worker create {}", file.told());
-    let ran = stand.run(&["--yes"], &[&create, "worker delete b2", "worker list"]);
+    let create = format!("workers create {}", file.told());
+    let ran = stand.run(&["--yes"], &[&create, "worker delete b2", "workers list"]);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert!(
         ran.out.contains("Created copy (n9), not started"),
@@ -1276,7 +1599,7 @@ fn makes_and_deletes_workers() {
     );
     assert!(ran.out.contains("Deleted lab sender (b2)"), "{ran:?}");
     /* Known at once, with no event of it come */
-    let listed = &ran.out[ran.out.find("NAME").unwrap()..];
+    let listed = &ran.out[ran.out.find("ID ").unwrap()..];
     assert!(
         listed.contains("copy") && !listed.contains("lab sender"),
         "{ran:?}"
@@ -1295,7 +1618,7 @@ fn makes_and_deletes_workers() {
         "{ran:?}"
     );
     assert_eq!(bodies.lock().unwrap().len(), 2);
-    let ran = stand.run(&["--yes"], &["worker delete router", "worker list"]);
+    let ran = stand.run(&["--yes"], &["worker delete router", "workers list"]);
     assert_eq!(ran.code, 5, "{ran:?}");
     assert!(ran.out.contains("router"), "{ran:?}");
 }
@@ -1379,42 +1702,51 @@ fn sets_a_secret_and_never_tells_it() {
 #[test]
 fn lists_and_removes_versions() {
     let (stand, bodies) = kept(|k| k.linked = true);
-    let ran = stand.run(&["--yes"], &["version list", "version remove 1.42.0"]);
+    let ran = stand.run(
+        &["--yes"],
+        &["system version list", "system version remove 1.42.0"],
+    );
     assert_eq!(ran.code, 0, "{ran:?}");
     assert!(ran.out.contains("factory (1.43.0)  running\n"), "{ran:?}");
     assert!(ran.out.contains("1.42.0            previous"), "{ran:?}");
-    assert!(ran.out.contains("version download 1.45.0"), "{ran:?}");
+    assert!(
+        ran.out.contains("system version download 1.45.0"),
+        "{ran:?}"
+    );
     assert_eq!(
         bodies.lock().unwrap()[0].0,
         "DELETE /updates/versions/1.42.0"
     );
     let ran = stand.run(
         &["--yes"],
-        &["version remove 9.9.9", "version remove factory"],
+        &[
+            "system version remove 9.9.9",
+            "system version remove factory",
+        ],
     );
     assert_eq!(ran.code, 2, "{ran:?}");
     assert_eq!(bodies.lock().unwrap().len(), 1);
-    let ran = kept(|_| {}).0.run(&[], &["version list"]);
+    let ran = kept(|_| {}).0.run(&[], &["system version list"]);
     assert!(ran.err.contains("not paired with it"), "{ran:?}");
 }
 
 #[test]
 fn follows_a_download_to_its_end() {
     let (stand, _) = kept(|k| k.stages = vec!["downloading", "checking", "ready"]);
-    let ran = stand.run(&[], &["version download 1.44.0"]);
+    let ran = stand.run(&[], &["system version download 1.44.0"]);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert_eq!(
         ran.out,
-        "1.44.0: downloading\n1.44.0: checking\n1.44.0: ready\nRuns with: version switch 1.44.0\n"
+        "1.44.0: downloading\n1.44.0: checking\n1.44.0: ready\nRuns with: system version switch 1.44.0\n"
     );
     let (stand, _) = kept(|k| k.stages = vec!["failed"]);
-    let ran = stand.run(&[], &["version download 1.44.0"]);
+    let ran = stand.run(&[], &["system version download 1.44.0"]);
     assert!(
         ran.code == 1 && ran.err.contains("signature is wrong"),
         "{ran:?}"
     );
     /* Restarted meanwhile: no job is told of */
-    let ran = kept(|_| {}).0.run(&[], &["version download 1.44.0"]);
+    let ran = kept(|_| {}).0.run(&[], &["system version download 1.44.0"]);
     assert!(ran.code == 6 && ran.err.contains("not known"), "{ran:?}");
 }
 
@@ -1428,7 +1760,7 @@ fn waits_for_a_switch_over_the_restart() {
     };
     /* The old one answers for a moment yet */
     let (ran, sent) = switch(
-        "version switch 1.44.0",
+        "system version switch 1.44.0",
         &[Some("factory"), None, Some("1.44.0")],
     );
     assert_eq!(ran.code, 0, "{ran:?}");
@@ -1444,7 +1776,7 @@ fn waits_for_a_switch_over_the_restart() {
     );
     assert_eq!(sent, [one]);
 
-    let (ran, sent) = switch("version rollback", &[None, Some("factory")]);
+    let (ran, sent) = switch("system version rollback", &[None, Some("factory")]);
     assert_eq!(ran.code, 1, "{ran:?}");
     assert!(
         ran.err
@@ -1453,19 +1785,19 @@ fn waits_for_a_switch_over_the_restart() {
     );
     assert_eq!(sent[0].0, "POST /updates/rollback");
 
-    let (ran, _) = switch("version switch 1.44.0", &[None, Some("signed out")]);
+    let (ran, _) = switch("system version switch 1.44.0", &[None, Some("signed out")]);
     assert!(
         ran.code == 6 && ran.err.contains("connect again"),
         "{ran:?}"
     );
-    let (ran, sent) = switch("version switch 9.9.9", &[]);
+    let (ran, sent) = switch("system version switch 9.9.9", &[]);
     assert!(
         ran.code == 1 && ran.err.contains("no version 9.9.9"),
         "{ran:?}"
     );
     assert!(sent.is_empty());
 
-    let (ran, sent) = switch("version switch factory", &[]);
+    let (ran, sent) = switch("system version switch factory", &[]);
     assert!(ran.code == 1 && ran.err.contains("runs already"), "{ran:?}");
     assert!(
         sent.is_empty() && !ran.err.contains("The workers"),
@@ -1474,7 +1806,7 @@ fn waits_for_a_switch_over_the_restart() {
 
     /* Asked first */
     let (stand, bodies) = kept(|_| {});
-    let ran = stand.run(&[], &["version switch 1.44.0"]);
+    let ran = stand.run(&[], &["system version switch 1.44.0"]);
     assert!(
         ran.code == 2 && ran.err.contains("in place of factory (1.43.0)?"),
         "{ran:?}"
@@ -1537,9 +1869,21 @@ impl Engine for Machine {
                 json!({ "supervised": true })
             }
             _ if line.starts_with("GET /logs?") => {
-                assert!(line.contains("order=desc"), "{line}");
+                if line.contains("order=asc") {
+                    assert!(line.contains("end="), "{line}");
+                    return Some((
+                        "200 OK",
+                        json!({ "payload": [stored(1, "info", "first"), stored(2, "info", "second")] }),
+                    ));
+                }
                 json!({ "payload": [stored(1, "warn", "Secret X removed by admin")] })
             }
+            "GET /settings/resources?worker=b2" => json!({ "workers": null }),
+            "GET /settings/resources?worker=a1" => json!({ "workers": [
+                { "id": "a1", "running": true, "cpu": 1.25, "memory": 52_428_800, "netIn": 1024,
+                  "netOut": 0, "processes": 2, "threads": 14, "history": [
+                    { "at": 1_798_000_000_000_u64, "cpu": 0, "memory": 1 },
+                    { "at": 1_798_000_600_000_u64, "cpu": 50, "memory": 2 }] }] }),
             _ if line.starts_with("GET /settings/resources?since=") => json!({
                 "load": [0.5, 0.4, 0.3], "cpuCount": 4, "cpuUser": 10, "cpuSystem": 2.5,
                 "memoryTotal": 8_589_934_592_u64, "memoryAvailable": 6_442_450_944_u64,
@@ -1711,9 +2055,33 @@ fn takes_no_secret_setting_on_the_line() {
 }
 
 #[test]
+fn tells_what_a_worker_uses() {
+    let (stand, _) = machine(&[]);
+    let ran = stand.run(&[], &["worker usage router"]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    for told in [
+        "1.2%",
+        "50 MB",
+        "takes in 1 KB/s, sends 0 B/s",
+        "Threads:     14",
+        "█",
+    ] {
+        assert!(ran.out.contains(told), "{told}: {ran:?}");
+    }
+    assert!(!ran.out.contains("Disk"), "not told: {ran:?}");
+    /* This one the engine tells nothing of */
+    let ran = stand.run(&[], &["worker usage \"lab sender\""]);
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert!(
+        ran.err.contains("What lab sender uses is not told"),
+        "{ran:?}"
+    );
+}
+
+#[test]
 fn tells_its_own_log() {
     let (stand, _) = machine(&[]);
-    let ran = stand.run(&[], &["log show --system --level warn --lines 7"]);
+    let ran = stand.run(&[], &["system log show --level warn --lines 7"]);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert!(ran.out.contains("Secret X removed by admin"), "{ran:?}");
     let asked = stand.lines();
@@ -1722,9 +2090,21 @@ fn tells_its_own_log() {
         asked.contains("level=warn") && asked.contains("limit=7"),
         "{asked}"
     );
-    let ran = stand.run(&[], &["log show router --system"]);
+    let ran = stand.run(&[], &["system log show --since 2h --until 1h --first"]);
+    let at = |said: &str| ran.out.find(said).unwrap_or_else(|| panic!("{ran:?}"));
+    assert!(at("first") < at("second"));
+    let ran = stand.run(
+        &[],
+        &[
+            "system log show --until later",
+            "system log live --until 1h",
+        ],
+    );
+    assert_eq!(ran.code, 2, "{ran:?}");
+    assert!(ran.err.contains("--until: 30s"), "{ran:?}");
+    let ran = stand.run(&[], &["worker log show router --system"]);
     assert_eq!(ran.code, 2, "one or the other: {ran:?}");
-    let ran = stand.run(&[], &["log follow --system"]);
+    let ran = stand.run(&[], &["system log live"]);
     assert!(ran.out.contains("Restart requested"), "{ran:?}");
     assert!(!ran.out.contains("A worker's own"), "{ran:?}");
 }
@@ -1800,7 +2180,7 @@ fn installs_what_waits_for_it() {
         waits(),
         vec![waits(), on_its_way(), state("stopped", none())],
         None,
-        "worker install --all",
+        "workers install --all",
     );
     assert_eq!(ran.code, 0, "{ran:?}");
     assert!(
@@ -1814,6 +2194,16 @@ fn installs_what_waits_for_it() {
             .collect::<Vec<_>>()
     };
     assert_eq!(posts(&stand), ["POST /worker@a1/init"]);
+
+    let (stand, ran) = cared(
+        state("needs-init", json!({ "group": "Lab" })),
+        vec![waits(), on_its_way(), state("stopped", none())],
+        None,
+        "workers install --group lab",
+    );
+    assert_eq!((ran.code, posts(&stand).len()), (0, 1), "{ran:?}");
+    let (stand, ran) = cared(waits(), vec![waits()], None, "workers install --group lab");
+    assert_eq!((ran.code, posts(&stand).len()), (1, 0), "{ran:?}");
 
     /* Its log tells why; what it told before is no news */
     let (_, ran) = cared(
@@ -1982,25 +2372,25 @@ fn moves_workers_to_the_version_that_runs() {
         (ran, sent)
     };
     let well = || vec![old, old, old, ("stopped", ""), ("started", "")];
-    let (ran, sent) = run(well(), &["--yes"], "version move-workers");
+    let (ran, sent) = run(well(), &["--yes"], "system version move-workers");
     assert_eq!((ran.code, sent), (0, 1), "{ran:?}");
     for name in ["router", "sender"] {
         let told = format!("{name}: runs with SyncBridge's version, started");
         assert!(ran.out.contains(&told), "{ran:?}");
     }
     /* Not without a yes, and not where there is none to move */
-    let (ran, sent) = run(well(), &[], "version move-workers");
+    let (ran, sent) = run(well(), &[], "system version move-workers");
     assert!(ran.code == 2 && sent == 0, "{ran:?}");
     let (ran, _) = run(
         vec![old, ("stopped", "")],
         &["--yes"],
-        "version move-workers",
+        "system version move-workers",
     );
     assert!(
         ran.code == 1 && ran.err.contains("sender: not started again, it is stopped"),
         "{ran:?}"
     );
-    let (ran, sent) = run(well(), &["--yes"], "version move-workers --no-wait");
+    let (ran, sent) = run(well(), &["--yes"], "system version move-workers --no-wait");
     assert!(
         ran.code == 0 && sent == 1 && !ran.out.contains("version, started"),
         "{ran:?}"
@@ -2010,7 +2400,7 @@ fn moves_workers_to_the_version_that_runs() {
         steps: [vec![old, ("started", "")], vec![old]],
         asked: false,
     });
-    let ran = stand.run_faster("300", &["--yes"], &["version move-workers"]);
+    let ran = stand.run_faster("300", &["--yes"], &["system version move-workers"]);
     assert!(
         ran.code == 6 && ran.err.contains("sender: not over in"),
         "{ran:?}"
@@ -2020,7 +2410,7 @@ fn moves_workers_to_the_version_that_runs() {
         steps: [vec![("started", "")], vec![("stopped", "")]],
         asked: false,
     });
-    let ran = stand.run(&[], &["version move-workers"]);
+    let ran = stand.run(&[], &["system version move-workers"]);
     assert!(
         ran.code == 0 && ran.out.contains("Every worker that runs"),
         "{ran:?}"
@@ -2082,6 +2472,11 @@ impl Engine for Channels {
             "workers/listen" => (some(), vec![]),
             "worker/query-logs" => {
                 assert_eq!(args[1]["channel"], "tcp/communication");
+                if args[1]["order"] == "asc" {
+                    assert_eq!(args[1]["direction"], json!(["in", "info"]));
+                    assert!(args[1]["end"].is_string());
+                    return (json!([first, sent_record(2, "in", "AP8Q")]), vec![]);
+                }
                 assert_eq!(args[1]["direction"], json!(["in"]));
                 (json!([first]), vec![])
             }
@@ -2119,7 +2514,7 @@ fn follows_what_a_channel_transmits() {
     let (stand, _) = channels();
     let ran = stand.run(
         &[],
-        &["log follow router --channel tcp/communication --direction in"],
+        &["worker log live router --channel tcp/communication --direction in"],
     );
     assert_eq!(
         ran.out,
@@ -2128,6 +2523,13 @@ fn follows_what_a_channel_transmits() {
         "{ran:?}"
     );
     assert!(ran.err.contains("40 before this one"), "{ran:?}");
+    let (stand, _) = channels();
+    let ran = stand.run(
+        &[],
+        &["worker log show router --channel tcp/communication --direction in --direction info --until 1h --first"],
+    );
+    let at = |said: &str| ran.out.find(said).unwrap_or_else(|| panic!("{ran:?}"));
+    assert!(at("MSH|") < at("00 ff 10"));
 }
 
 #[test]
@@ -2136,16 +2538,16 @@ fn turns_channels_on_and_off() {
     let ran = stand.run(
         &["--yes"],
         &[
-            "channel list router",
-            "channel list --system",
-            "channel on router tcp/communication --for 10m",
-            "channel on router tcp/communication",
-            "channel off router tcp/communication",
-            "channel set router console --level debug --keep default --max-size 2g --error-stack on",
-            "channel set router tcp/communication --events read,write",
-            "channel set --system --level debug --keep 3 --error-stack default",
-            "log clear router",
-            "log clear --system",
+            "worker log channel list router",
+            "system log channel list",
+            "worker log channel on router tcp/communication --for 10m",
+            "worker log channel on router tcp/communication",
+            "worker log channel off router tcp/communication",
+            "worker log channel set router console --level debug --keep default --max-size 2g --error-stack on",
+            "worker log channel set router tcp/communication --events read,write",
+            "system log channel set --level debug --keep 3 --error-stack default",
+            "worker log clear router",
+            "system log clear",
         ],
     );
     assert_eq!(ran.code, 0, "{ran:?}");
@@ -2182,23 +2584,26 @@ fn turns_channels_on_and_off() {
             one("DELETE /logs/channels?channel=console", Value::Null),
         ]
     );
-    let ran = stand.run(&[], &["channel off router none"]);
+    let ran = stand.run(&[], &["worker log channel off router none"]);
     assert!(
         ran.code == 1 && ran.err.contains("is not a log channel of the worker"),
         "{ran:?}"
     );
     let count = bodies.lock().unwrap().len();
     for (line, code) in [
-        ("channel set router console", 2),
-        ("channel set router --level debug", 2),
-        ("channel set --system", 2),
-        ("channel set router console --system --level debug", 2),
-        ("channel set --system --max-size 2g", 2),
-        ("channel set --system --events read", 2),
-        ("channel set router console --keep 0", 2),
-        ("channel on router console --for soon", 2),
-        ("log show router --direction in", 2),
-        ("log clear router", 2),
+        ("worker log channel set router console", 2),
+        ("worker log channel set router --level debug", 2),
+        ("system log channel set", 2),
+        (
+            "worker log channel set router console --system --level debug",
+            2,
+        ),
+        ("system log channel set --max-size 2g", 2),
+        ("system log channel set --events read", 2),
+        ("worker log channel set router console --keep 0", 2),
+        ("worker log channel on router console --for soon", 2),
+        ("worker log show router --direction in", 2),
+        ("worker log clear router", 2),
     ] {
         assert_eq!(stand.run(&[], &[line]).code, code, "{line}");
     }
@@ -2206,31 +2611,35 @@ fn turns_channels_on_and_off() {
 }
 
 #[test]
-fn changes_a_workers_own_and_takes_a_kept_one_back() {
+fn changes_a_workers_own_and_takes_a_backup_back() {
     let (stand, bodies) = channels();
     let ran = stand.run(
         &["--yes"],
         &[
             "worker set router group \"Lab 2\"",
             "worker set router app-version \"\"",
-            "profile kept router",
-            "profile restore router k1",
+            "worker set router icon https://a.example/i.svg",
+            "worker set router icon \"\"",
+            "worker profile backups router",
+            "worker profile restore router k1",
         ],
     );
     assert_eq!(ran.code, 0, "{ran:?}");
     assert!(
-        ran.out.contains("k1    2026-12-20 10:00:00  2.0.0"),
+        ran.out.contains("k1      2026-12-20 10:00:00  2.0.0"),
         "{ran:?}"
     );
     let sent = bodies.lock().unwrap().clone();
     assert_eq!(sent[0].1, json!({ "group": "Lab 2" }));
     assert_eq!(sent[1].1, json!({ "appVersion": "" }));
-    assert_eq!(sent[2].0, "POST /worker@a1/profile/kept/k1/restore");
-    let ran = stand.run(&["--yes"], &["profile restore router k9"]);
+    assert_eq!(sent[2].1, json!({ "iconUrl": "https://a.example/i.svg" }));
+    assert_eq!(sent[3].1, json!({ "iconUrl": null }));
+    assert_eq!(sent[4].0, "POST /worker@a1/profile/kept/k1/restore");
+    let ran = stand.run(&["--yes"], &["worker profile restore router k9"]);
     assert_eq!(ran.code, 1, "{ran:?}");
     let ran = stand.run(&[], &["worker set router name \"\""]);
     assert_eq!(ran.code, 2, "{ran:?}");
-    assert_eq!(bodies.lock().unwrap().len(), 3);
+    assert_eq!(bodies.lock().unwrap().len(), 5);
 }
 
 /// Its packages, the Marketplace's, and versions brought to it otherwise
@@ -2407,17 +2816,20 @@ fn searches_the_marketplace() {
     let (stand, _) = store(|_| {});
     let ran = stand.run(
         &[],
-        &["package search lab router --kind app --category a&b --own --min-rating 4 --limit 1"],
+        &["package search lab router --kind app --category a&b --category c,d --pricing free --pricing commercial --interface @acme/hl7:Link --own --min-rating 4 --limit 1 --skip 2"],
     );
     assert_eq!(ran.code, 0, "{ran:?}");
     assert!(ran.out.contains("HL7 Router"), "{ran:?}");
-    assert!(ran.err.contains("1 of 7"), "{ran:?}");
+    assert!(ran.err.contains("3 to 3 of 7: --skip 3"), "{ran:?}");
     let asked = stand.lines();
     let asked = asked.iter().find(|l| l.contains("marketplace?")).unwrap();
     for part in [
         "search=lab%20router",
         "kind=app",
-        "categories=a%26b",
+        "categories=a%26b&categories=%22c%2Cd%22",
+        "pricings=free&pricings=commercial",
+        "interfaces=%40acme%2Fhl7%3ALink",
+        "offset=2",
         "own=true",
         "minRating=4",
         "limit=1",
@@ -2458,7 +2870,7 @@ fn uploads_files() {
     let none = stand.run(&[], &[&format!("package upload {good} {missing}")]);
     let hollow = stand.run(&[], &[&format!("package upload {empty}")]);
     let after = bodies.lock().unwrap().len();
-    let taken = stand.run(&[], &[&format!("version upload {version}")]);
+    let taken = stand.run(&[], &[&format!("system version upload {version}")]);
     std::fs::remove_dir_all(&dir).unwrap();
 
     assert_eq!(both.code, 1, "{both:?}");
@@ -2487,7 +2899,9 @@ fn uploads_files() {
     assert!(form.ends_with(&format!("\r\n{edge}--\r\n")), "{form}");
     assert_eq!(taken.code, 0, "{taken:?}");
     assert!(
-        taken.out.contains("Runs with: version switch 1.44.0"),
+        taken
+            .out
+            .contains("Runs with: system version switch 1.44.0"),
         "{taken:?}"
     );
 }
@@ -2498,9 +2912,9 @@ fn tells_of_versions() {
     let ran = stand.run(
         &[],
         &[
-            "version show 1.42.0",
-            "version show 1.45.0",
-            "version history",
+            "system version show 1.42.0",
+            "system version show 1.45.0",
+            "system version history",
         ],
     );
     assert_eq!(ran.code, 0, "{ran:?}");
@@ -2515,7 +2929,7 @@ fn tells_of_versions() {
     ] {
         assert!(ran.out.contains(told), "{told}: {ran:?}");
     }
-    assert_eq!(stand.run(&[], &["version show 9.9.9"]).code, 1);
+    assert_eq!(stand.run(&[], &["system version show 9.9.9"]).code, 1);
 }
 
 #[test]
@@ -2648,7 +3062,7 @@ impl Engine for Cards {
     }
 }
 
-const RUN: &str = "action run router ops/beds b1 free";
+const RUN: &str = "worker dashboard action run router ops/beds b1 free";
 
 fn cards(steps: Value) -> (Stand, Bodies) {
     let bodies = Bodies::default();
@@ -2668,7 +3082,7 @@ fn bodies_of(bodies: &Bodies) -> Vec<Value> {
 fn runs_a_cards_action() {
     let (stand, bodies) =
         cards(json!([{ "status": "done", "message": { "en": "Bed 1 is free" } }]));
-    let ran = stand.run(&[], &["action list router", RUN]);
+    let ran = stand.run(&[], &["worker dashboard action list router", RUN]);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert!(
         ran.out.contains("ops/beds  b1    free    Free it"),
@@ -2715,7 +3129,7 @@ fn gives_up_what_no_one_answers() {
     /* The next command is not taken for an answer */
     for (ask, args) in [(&sure, &[][..]), (&fields, &["--yes"][..])] {
         let (stand, bodies) = cards(json!([ask, { "status": "done", "message": "Left" }]));
-        let ran = stand.run(args, &[RUN, "worker list"]);
+        let ran = stand.run(args, &[RUN, "workers list"]);
         assert!(
             ran.code == 2 && ran.err.contains("no one is there") && ran.err.contains("Left"),
             "{ran:?}"
@@ -2747,13 +3161,396 @@ fn gives_limits_again_and_clears_every_log() {
         ran.code == 1 && ran.err.contains("at its next start"),
         "{ran:?}"
     );
-    let ran = stand.run(&[], &["log clear --all"]);
+    let ran = stand.run(&[], &["system log clear --all"]);
     assert!(
         ran.code == 2 && ran.err.contains("each worker's"),
         "{ran:?}"
     );
     assert_eq!(bodies.lock().unwrap().len(), 1);
-    assert_eq!(stand.run(&["-y"], &["log clear --all"]).code, 0);
+    assert_eq!(stand.run(&["-y"], &["system log clear --all"]).code, 0);
     assert_eq!(sent(&bodies), "DELETE /logs/all");
-    assert_eq!(stand.run(&["-y"], &["log clear --all router"]).code, 2);
+    assert_eq!(
+        stand.run(&["-y"], &["system log clear --all router"]).code,
+        2
+    );
+}
+
+/// What its workers ask to be allowed, and its plugins. `old`: from before
+/// any of it could be asked for
+#[derive(Default)]
+struct Allowing {
+    bodies: Bodies,
+    old: bool,
+}
+
+impl Allowing {
+    fn router() -> Value {
+        let mut w = worker("a1", "router", "started");
+        w["networkRequests"] = json!(2);
+        w["captures"] = json!({
+            "waiting": [
+                { "interface": "eth0", "filter": "tcp port 2575", "at": "2026-12-27T10:00:00Z" },
+                { "interface": "eth0", "filter": "", "at": "2026-12-27T10:00:00Z" },
+                { "interface": "eth1", "filter": "", "at": "2026-12-27T10:00:00Z" },
+            ],
+            "approved": [{ "interface": "lo", "filter": "udp", "by": "eve", "at": "2026-12-27T10:00:00Z" }],
+            "refused": [{ "interface": "wlan0", "filter": "", "by": "eve", "at": "2026-12-27T10:00:00Z" }],
+        });
+        w
+    }
+
+    fn network() -> Value {
+        json!({
+            "rules": [
+                { "id": "r-open", "direction": "out", "protocol": "any", "address": "any", "port": "any",
+                  "allow": true, "at": "2026-12-27T10:00:00Z" },
+                { "id": "r-no", "direction": "out", "protocol": "tcp", "address": "10.0.0.0/8", "port": "any",
+                  "allow": false, "by": "eve", "at": "2026-12-27T10:00:00Z" },
+            ],
+            "requests": [{ "id": "q", "direction": "in", "protocol": "tcp", "address": "any", "port": "2575",
+                "first": "2026-12-27T10:00:00Z", "last": "2026-12-27T10:00:00Z",
+                "inConfiguration": true, "name": "lis.lab",
+                "reason": { "tr": "HL7 alır", "en": "Takes HL7\u{1b}[2J" } }],
+            "notHeld": "IN_CONTAINER",
+        })
+    }
+
+    fn disk(pending: bool) -> Value {
+        json!({ "whole": true, "isolated": true, "closable": true, "pending": pending, "user": "sbw-a1",
+            "folders": [{ "path": "/srv/in", "access": "read", "by": "eve", "at": "2026-12-27T10:00:00Z",
+                          "problem": "denied", "command": "setfacl -m u:sbw-a1:rx /srv/in" }] })
+    }
+
+    fn plugin(name: &str) -> Value {
+        json!({ "name": name, "package": "@acme/audit", "version": "1.2.0", "title": "Audit",
+            "enabled": true, "status": "approval", "settings": [], "permissions": ["log:read"],
+            "needsApproval": { "permissions": ["network:connect"], "hosts": ["db.lab"] } })
+    }
+}
+
+impl Engine for Allowing {
+    fn sent(&mut self, line: &str, body: &Value) -> Option<(&'static str, Value)> {
+        let (method, path) = line.split_once(' ')?;
+        if method == "POST" && !path.starts_with("/auth") {
+            let sent = (line.to_owned(), body.clone());
+            self.bodies.lock().unwrap().push(sent);
+        }
+        let of = |payload: Value| Some(("200 OK", json!({ "payload": payload })));
+        if self.old && (path.ends_with("/network") || path.contains("/captures/")) {
+            /* As 1.44.1 answers a path it does not have */
+            let told = json!({ "errors": [{ "message": format!("Cannot {method} /api{path}"),
+                "severity": "error", "code": "NotFoundException" }] });
+            return Some(("404 Not Found", told));
+        }
+        match path {
+            "/worker@a1" => of(Self::router()),
+            "/worker@a1/network" | "/worker@a1/network/remove" => of(Self::network()),
+            "/worker@a1/network/add" if body["rules"][0]["port"] == "81" => Some((
+                "422 Unprocessable Entity",
+                json!({ "errors": [{ "message": "Saved, but not applied yet: nft",
+                                     "code": "NETWORK_NOT_APPLIED" }] }),
+            )),
+            "/worker@a1/network/add" => of(Self::network()),
+            "/worker@a1/disk" => of(Self::disk(false)),
+            p if p.starts_with("/worker@a1/disk/") => of(Self::disk(true)),
+            p if p.starts_with("/worker@a1/captures/") => of(Self::router()),
+            "/settings/plugins" => of(json!([Self::plugin("audit"), Self::plugin("broken")])),
+            "/settings/plugins/audit/approve" => of(Self::plugin("audit")),
+            "/settings/plugins/audit/turn-on" => Some((
+                "200 OK",
+                json!({ "result": "active", "plugin": { "questions": [{ "title": "The license" }] } }),
+            )),
+            "/settings/plugins/broken/turn-on" => Some((
+                "200 OK",
+                json!({ "result": "failed", "plugin": { "error": "no such table" } }),
+            )),
+            _ => None,
+        }
+    }
+
+    fn asked(&mut self, event: &str, _: &[Value]) -> (Value, Vec<Then>) {
+        match event {
+            "workers/listen" => (json!([Self::router()]), vec![]),
+            _ => (Value::Null, vec![]),
+        }
+    }
+}
+
+fn allowing(options: &[&str], lines: &[&str]) -> (Ran, Vec<(String, Value)>) {
+    let bodies = Bodies::default();
+    let stand = Stand::new(Allowing {
+        bodies: bodies.clone(),
+        old: false,
+    });
+    let ran = stand.run(options, lines);
+    let sent = bodies.lock().unwrap().clone();
+    (ran, sent)
+}
+
+/// The id of what is listed so
+fn permission(what: &str) -> String {
+    let (ran, _) = allowing(&["--json"], &["worker permission list router"]);
+    let told: Value = serde_json::from_str(&ran.out).unwrap();
+    let all = told["permissions"].as_array().unwrap();
+    let one = all.iter().find(|p| p["what"] == what);
+    let one = one.unwrap_or_else(|| panic!("{what}: {told:#}"));
+    one["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn tells_what_a_worker_is_allowed() {
+    let (ran, sent) = allowing(
+        &[],
+        &[
+            "worker permission list router",
+            "worker show router",
+            "plugin list",
+            "plugin show audit",
+        ],
+    );
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(sent.is_empty());
+    for told in [
+        "waiting network in tcp any 2575 2026-12-27 10:00:00 Takes HL7, in its settings as lis.lab",
+        "waiting capture eth0, tcp port 2575 2026-12-27 10:00:00",
+        "allowed network out any any any 2026",
+        "allowed disk the whole disk ",
+        "allowed disk /srv/in, read eve 2026-12-27 10:00:00 its user may not reach it",
+        "allowed capture lo, udp eve",
+        "refused network out tcp 10.0.0.0/8 any eve",
+        "refused capture wlan0, everything eve",
+    ] {
+        let squeezed = ran.out.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(squeezed.contains(told), "{told}\n{}", ran.out);
+    }
+    for told in [
+        "2 network connections, 3 packet captures",
+        "waits for approval  network:connect (hosts: db.lab)",
+        "Needs:       log:read\n",
+    ] {
+        assert!(ran.out.contains(told), "{told}\n{}", ran.out);
+    }
+    let waits = "router: waits for approval of 2 network connections, 3 packet captures";
+    assert!(ran.err.contains(waits), "{}", ran.err);
+    let not_held = "hold nothing back on this machine: SyncBridge runs in a container";
+    assert!(ran.err.contains(not_held), "{}", ran.err);
+    assert!(ran.err.contains("worker permission allow router <id>"));
+    let id = permission("lo, udp");
+    assert!(ran.out.contains(&format!("{id}  allowed")), "{}", ran.out);
+}
+
+#[test]
+fn allows_and_takes_back() {
+    let of = |does: &str, what: &str| {
+        let id = permission(what);
+        /* As much of it as one types */
+        format!("worker permission {does} router {}", &id[..5])
+    };
+    let answers = [
+        of("allow", "in tcp any 2575"),
+        of("refuse", "in tcp any 2575"),
+        of("revoke", "out any any any"),
+        of("revoke", "/srv/in, read"),
+        of("revoke", "the whole disk"),
+        of("allow", "eth0, everything"),
+        of("refuse", "eth1, everything"),
+        of("revoke", "lo, udp"),
+        of("revoke", "wlan0, everything"),
+    ];
+    let given = [
+        "worker permission allow router network out tcp 10.0.0.5 5432",
+        "worker permission refuse router network in udp 10.0.0.0/8 any --close-rest",
+        "worker permission allow router disk /srv/in/ write",
+        "worker permission allow router whole-disk",
+        "plugin approve audit",
+        "plugin enable audit",
+    ];
+    let lines = answers.iter().map(String::as_str).chain(given);
+    let (ran, sent) = allowing(&["--yes"], &lines.collect::<Vec<_>>());
+    let of = |what: &str| format!("POST /worker@a1/{what}");
+    let rule = |direction: &str, protocol: &str, address: &str, port: &str, allow: bool| {
+        json!({ "direction": direction, "protocol": protocol, "address": address, "port": port,
+                "allow": allow })
+    };
+    let capture = |interface: &str| json!({ "interface": interface, "filter": "" });
+    let add = |rule: Value, close: bool| json!({ "rules": [rule], "closeOpen": close });
+    let expected = [
+        (
+            of("network/add"),
+            add(rule("in", "tcp", "any", "2575", true), false),
+        ),
+        (
+            of("network/add"),
+            add(rule("in", "tcp", "any", "2575", false), false),
+        ),
+        (of("network/remove"), json!({ "id": "r-open" })),
+        (of("disk/remove"), json!({ "path": "/srv/in" })),
+        (of("disk/whole"), json!({ "open": false })),
+        (of("captures/approve"), capture("eth0")),
+        (of("captures/refuse"), capture("eth1")),
+        (of("captures/revoke"), json!({ "interface": "lo" })),
+        (of("captures/forget"), capture("wlan0")),
+        (
+            of("network/add"),
+            add(rule("out", "tcp", "10.0.0.5", "5432", true), false),
+        ),
+        (
+            of("network/add"),
+            add(rule("in", "udp", "10.0.0.0/8", "any", false), true),
+        ),
+        (
+            of("disk/add"),
+            json!({ "path": "/srv/in/", "access": "write" }),
+        ),
+        (of("disk/whole"), json!({ "open": true })),
+        ("POST /settings/plugins/audit/approve".into(), json!({})),
+        ("POST /settings/plugins/audit/turn-on".into(), json!({})),
+    ];
+    assert_eq!(sent, expected, "{ran:?}");
+    assert_eq!(ran.code, 0, "{ran:?}");
+    for told in [
+        "router: in tcp any 2575 allowed",
+        "router: in tcp any 2575 refused",
+        "router: out any any any is no longer allowed by a rule",
+        "router: /srv/in is taken back",
+        "router: eth0, everything may be captured",
+        "router: out tcp 10.0.0.5 5432 allowed",
+        "Taken when it starts again: worker restart router",
+        "Taken when SyncBridge restarts: system restart",
+        "One that runs goes on until it ends",
+        "audit: runs",
+    ] {
+        assert!(ran.out.contains(told), "{told}\n{ran:?}");
+    }
+    for told in [
+        "also where this allows it: out tcp 10.0.0.0/8 any",
+        "Everything going out is allowed to it already",
+        "It asks: The license (`plugin answer audit`)",
+        "/srv/in: its user may not reach it",
+        "reach /srv/in, run on the host: setfacl -m u:sbw-a1:rx /srv/in",
+    ] {
+        assert!(ran.err.contains(told), "{told}\n{ran:?}");
+    }
+}
+
+/// What opens the most, or cuts all the rest, is asked first: here no one is
+/// there to answer
+#[test]
+fn asks_before_it_opens_or_cuts_much() {
+    let of =
+        |does: &str, what: &str| format!("worker permission {does} router {}", permission(what));
+    for line in [
+        "worker permission allow router network in tcp any 80",
+        "worker permission allow router network in tcp 0.0.0.0/0 80",
+        "worker permission allow router network out any ::/0 443",
+        "worker permission refuse router network in tcp any 2575",
+        "worker permission refuse router network out any any any",
+        "worker permission allow router network out tcp 10.0.0.5 80 --close-rest",
+        "worker permission allow router whole-disk",
+        &of("allow", "in tcp any 2575"),
+        &of("allow", "eth1, everything"),
+        &of("refuse", "in tcp any 2575"),
+        &of("revoke", "out any any any"),
+        &of("revoke", "the whole disk"),
+        &of("revoke", "/srv/in, read"),
+        &of("revoke", "lo, udp"),
+        "plugin approve audit",
+        "plugin enable audit",
+    ] {
+        let (ran, sent) = allowing(&[], &[line]);
+        assert_eq!(ran.code, 2, "{line}: {ran:?}");
+        assert!(ran.err.contains("--yes"), "{line}: {ran:?}");
+        assert!(sent.is_empty(), "{line}: {sent:?}");
+    }
+}
+
+#[test]
+fn allows_nothing_that_is_not_plain() {
+    let of =
+        |does: &str, what: &str| format!("worker permission {does} router {}", permission(what));
+    for (line, code, told) in [
+        (
+            "worker permission allow router network out tcp 10.0.0.5",
+            2,
+            "<PORT>",
+        ),
+        (
+            "worker permission allow router 000000",
+            1,
+            "no permission with the id 000000",
+        ),
+        /* Too short to be meant */
+        ("worker permission allow router 00", 1, "no permission"),
+        (
+            &of("allow", "lo, udp"),
+            1,
+            "waits for no answer: it is allowed already",
+        ),
+        (
+            &of("revoke", "eth1, everything"),
+            1,
+            "`worker permission allow` or `refuse` gives it",
+        ),
+        (
+            "worker permission allow router network out sctp 10.0.0.5 80",
+            2,
+            "tcp, udp, any",
+        ),
+        (
+            "worker permission allow router 4f2a out tcp 10.0.0.5 80",
+            2,
+            "4f2a is no kind",
+        ),
+        (
+            "worker permission refuse router disk /srv/in read",
+            2,
+            "worker permission revoke router <id>",
+        ),
+        (
+            "worker permission network show router",
+            2,
+            "Permissions are one list",
+        ),
+        ("plugin enable aud", 1, "Did you mean audit?"),
+    ] {
+        let (ran, sent) = allowing(&["--yes"], &[line]);
+        assert_eq!(ran.code, code, "{line}: {ran:?}");
+        assert!(ran.err.contains(told), "{line}: {ran:?}");
+        assert!(sent.is_empty(), "{line}: {sent:?}");
+    }
+    /* Sent, and not as it was wished */
+    for (line, told) in [
+        (
+            "worker permission allow router network out tcp 10.0.0.5 81",
+            "Saved, but not applied yet",
+        ),
+        ("plugin enable broken", "not running: no such table"),
+    ] {
+        let (ran, sent) = allowing(&["--yes"], &[line]);
+        assert_eq!((ran.code, sent.len()), (1, 1), "{line}: {ran:?}");
+        assert!(ran.err.contains(told), "{line}: {ran:?}");
+    }
+}
+
+#[test]
+fn knows_an_engine_too_old_to_ask() {
+    let stand = Stand::new(Allowing {
+        old: true,
+        ..Allowing::default()
+    });
+    let refuse = format!(
+        "worker permission refuse router {}",
+        permission("eth1, everything")
+    );
+    let ran = stand.run(&[], &[&refuse]);
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert!(ran.err.contains("The engine is too old for it"), "{ran:?}");
+    /* What it can tell is told */
+    let ran = stand.run(&[], &["worker permission list router"]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(ran.out.contains("eth1, everything"), "{ran:?}");
+    assert!(
+        ran.err.contains("allowed of the network is not told"),
+        "{ran:?}"
+    );
 }

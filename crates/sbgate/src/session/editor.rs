@@ -53,6 +53,11 @@ impl Editor {
         }
     }
 
+    pub fn forget(&mut self) {
+        self.history.clear();
+        self.past = None;
+    }
+
     /// In place of what is before the cursor from `from` on
     pub fn put(&mut self, from: usize, text: &str) {
         let text = one_line(text);
@@ -259,12 +264,12 @@ mod tests {
     #[test]
     fn goes_through_what_was_typed() {
         let mut e = Editor::default();
-        for line in ["log show a", "worker list", "worker list", "log show b"] {
+        for line in ["log show a", "workers list", "workers list", "log show b"] {
             e.remember(line);
         }
         e.set("lo");
         press(&mut e, "up up");
-        assert_eq!(e.text(), "worker list");
+        assert_eq!(e.text(), "workers list");
         press(&mut e, "up up up");
         assert_eq!(e.text(), "log show a");
         press(&mut e, "down down down");

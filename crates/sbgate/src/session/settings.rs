@@ -32,6 +32,7 @@ pub fn names(api: &Api) -> Vec<Other> {
         .map(|s| Other {
             name: text(s, "key"),
             values: values_of(s),
+            ..Other::default()
         })
         .collect()
 }

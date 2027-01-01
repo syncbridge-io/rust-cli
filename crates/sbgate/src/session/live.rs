@@ -13,7 +13,7 @@ use sbcommon::error::{Exit, Failure, Result};
 use sbcommon::look::{Look, Row, named_state};
 use sbcommon::output::{Out, text};
 use sbcommon::pace::paced;
-use sbcommon::workers::{RUNNING, name_of, state_told};
+use sbcommon::workers::{RUNNING, asking, asks_of, name_of, state_told};
 
 /// A state that lasts this long is told, whatever it is
 const SETTLED: Duration = Duration::from_secs(1);
@@ -24,6 +24,8 @@ struct State {
     workers: Vec<Value>,
     /// The status each was told in last
     told: HashMap<String, String>,
+    /// What each asked for last
+    asked: HashMap<String, (u64, u64)>,
     /// To be looked at again in a moment, and since when: on its way up or
     /// down a worker is unhealthy for a moment, which is no news
     unsettled: HashMap<String, Instant>,
@@ -89,6 +91,21 @@ impl Live {
         self.tell(state, named_state(&name_of(w), &state_told(w)));
     }
 
+    /// What waits for an approval, where it is more than before
+    fn tell_asks(&self, state: &mut State, w: &Value) {
+        let now = asking(w);
+        let had = state.asked.insert(text(w, "id"), now).unwrap_or_default();
+        if now.0 > had.0 || now.1 > had.1 {
+            let line = format!("{}: waits for approval of {}", name_of(w), asks_of(w));
+            self.tell(state, Row::of(line, Look::Warning));
+        }
+    }
+
+    pub fn tell_line(&self, line: &str) {
+        let mut state = self.state();
+        self.tell(&mut state, Row::of(line, Look::Warning));
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -123,6 +140,11 @@ impl Live {
                 self.tell(&mut state, named_state(&name_of(w), &state_told(w)));
             }
             state.told.insert(id, status);
+            if tell {
+                self.tell_asks(&mut state, w);
+            } else {
+                state.asked.insert(text(w, "id"), asking(w));
+            }
         }
         state.workers = workers;
     }
@@ -199,6 +221,7 @@ impl Live {
                     }
                 }
                 let w = w.clone();
+                self.tell_asks(&mut state, &w);
                 if text(&w, "status") == "unhealthy" {
                     state.unsettled.entry(id).or_insert_with(Instant::now);
                 } else {
@@ -228,6 +251,22 @@ impl Live {
         self.state().workers.clone()
     }
 
+    /// What each says it does, read just now: no event of the list tells that
+    pub fn say(&self, read: &[Value]) {
+        let mut state = self.state();
+        for w in state.workers.iter_mut().filter_map(Value::as_object_mut) {
+            let Some(now) = read.iter().find(|r| Some(&r["id"]) == w.get("id")) else {
+                continue;
+            };
+            for field in ["glance", "activity"] {
+                match &now[field] {
+                    Value::Null => w.remove(field),
+                    said => w.insert(field.to_owned(), said.clone()),
+                };
+            }
+        }
+    }
+
     pub fn worker(&self, id: &str) -> Option<Value> {
         let state = self.state();
         state.workers.iter().find(|w| text(w, "id") == id).cloned()
@@ -242,6 +281,7 @@ impl Live {
         let named = state.workers.iter().map(|w| Named {
             id: text(w, "id"),
             name: text(w, "displayName"),
+            group: text(w, "group"),
             runs: RUNNING.contains(&text(w, "status").as_str()),
         });
         named.collect()

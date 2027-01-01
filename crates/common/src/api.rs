@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::path::Path;
@@ -11,6 +12,7 @@ use ureq::http::{Method, Request, Response, Uri};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body, SendBody};
 
+use crate::busy;
 use crate::error::{Exit, Failure, Result};
 use crate::output::{changing, note};
 use crate::pace::{paced, sleep};
@@ -65,6 +67,25 @@ pub struct Api {
 }
 
 type Link = Box<dyn Fn() -> Result<String> + Send + Sync>;
+
+thread_local! {
+    static STOPS: Cell<Option<fn() -> bool>> = const { Cell::new(None) };
+}
+
+/// Until it is dropped, nothing more is read on this thread once `stop` says
+/// so. For what only reads: a change is followed to its end
+pub struct Stops(());
+
+pub fn stops_when(stop: fn() -> bool) -> Stops {
+    STOPS.set(Some(stop));
+    Stops(())
+}
+
+impl Drop for Stops {
+    fn drop(&mut self) {
+        STOPS.set(None);
+    }
+}
 
 /// What the gate gave for a host. All that ask share it: it may end before
 /// they do, and is then asked for anew
@@ -189,6 +210,21 @@ impl Api {
         if *locked(&gate.cookie) != known {
             return Ok(());
         }
+        self.enter(gate)
+    }
+
+    /// For whoever signed in to Console just now. Refused, nothing goes on by
+    /// the cookie of the one before
+    pub fn enter_anew(&self) -> Result<()> {
+        let Some(gate) = &self.gate else {
+            return Err(not_ours());
+        };
+        let _asking = locked(&gate.asking);
+        locked(&gate.cookie).clear();
+        self.enter(gate)
+    }
+
+    fn enter(&self, gate: &Gate) -> Result<()> {
         let link = (gate.link)()?;
         if format!("{}api", place_told(&link, &gate.own)?) != self.base {
             return Err(Failure::new(
@@ -252,6 +288,10 @@ impl Api {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<Value> {
+        if does == Does::Read && STOPS.get().is_some_and(|stop| stop()) {
+            return Err(Failure::failed("Stopped"));
+        }
+        let _busy = busy::begin();
         let mut url = format!("{}{path}", self.base);
         for (i, (name, value)) in query.iter().enumerate() {
             url.push(if i == 0 { '?' } else { '&' });
@@ -391,6 +431,7 @@ impl Api {
         url: &str,
         body: Option<&Value>,
     ) -> Result<Response<Body>> {
+        let _busy = busy::begin();
         let time = paced(time);
         let request = self.request(method, url);
         let wrong = |e: ureq::http::Error| Failure::usage(format!("Not a request to send: {e}"));
@@ -428,6 +469,7 @@ impl Api {
 
 /// A form, as a sign-in's server takes it: its status, and what it answers
 pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<(u16, Value)> {
+    let _busy = busy::begin();
     let form: Vec<String> = fields
         .iter()
         .map(|(name, value)| format!("{name}={}", encode(value)))
@@ -663,6 +705,8 @@ fn refused(does: Does, status: u16, body: Option<&Value>) -> Failure {
     };
     failure.code = code;
     failure.status = Some(status);
+    let details = first.map(|e| e["details"].clone());
+    failure.details = details.filter(|d| !d.is_null()).map(Box::new);
     failure
 }
 
@@ -875,6 +919,21 @@ mod own_machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_no_more_once_it_is_stopped() {
+        /* No one is there: what is sent ends as not reached */
+        let api = Api::signed_out("http://127.0.0.1:1".into());
+        let read = || api.get("/workers").unwrap_err();
+        let stops = stops_when(|| true);
+        assert_eq!(read().message, "Stopped");
+        let change = api.call(Does::Change, Method::POST, "/x", &[], None);
+        assert_eq!(change.unwrap_err().exit, Exit::NotReached);
+        drop(stops);
+        assert_eq!(read().exit, Exit::NotReached);
+        let _stops = stops_when(|| false);
+        assert_eq!(read().exit, Exit::NotReached);
+    }
 
     #[test]
     fn takes_an_address() {

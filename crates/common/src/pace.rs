@@ -15,5 +15,6 @@ pub fn paced(time: Duration) -> Duration {
 }
 
 pub fn sleep(time: Duration) {
+    let _busy = crate::busy::begin();
     std::thread::sleep(paced(time));
 }

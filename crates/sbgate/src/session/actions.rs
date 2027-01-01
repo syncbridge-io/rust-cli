@@ -7,11 +7,11 @@ use serde_json::{Map, Value, json};
 use ureq::http::Method;
 
 use super::Session;
-use super::dashboard::one_text;
 use super::prompt::ActionDo;
 use sbcommon::api::{Api, Does, encode};
 use sbcommon::error::{Exit, Failure, Result};
-use sbcommon::output::{clean, text};
+use sbcommon::output::{clean, one_text, text};
+use sbcommon::secrets::ask_hidden;
 use sbcommon::workers::name_of;
 
 /// Of a list, this many are told before one is chosen
@@ -52,7 +52,11 @@ fn offered(all: &Value) -> Vec<Offered> {
 }
 
 /// What was typed for a field, as its kind is sent; None: nothing
-fn read_value(kind: &str, is_list: bool, typed: &str) -> std::result::Result<Value, String> {
+pub(super) fn read_value(
+    kind: &str,
+    is_list: bool,
+    typed: &str,
+) -> std::result::Result<Value, String> {
     if is_list {
         let each = typed.split(',').map(str::trim).filter(|t| !t.is_empty());
         let each: std::result::Result<Vec<_>, _> =
@@ -78,7 +82,7 @@ fn read_value(kind: &str, is_list: bool, typed: &str) -> std::result::Result<Val
 }
 
 /// As a person would type it
-fn typed_as(value: &Value) -> String {
+pub(super) fn typed_as(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::Bool(true) => "yes".into(),
@@ -90,7 +94,7 @@ fn typed_as(value: &Value) -> String {
 }
 
 /// What may be chosen: what is sent, what is shown of it
-fn choices_of(field: &Value, given: &Value) -> Vec<(Value, String)> {
+pub(super) fn choices_of(field: &Value, given: &Value) -> Vec<(Value, String)> {
     if let Some(given) = given.as_array() {
         return given
             .iter()
@@ -102,7 +106,7 @@ fn choices_of(field: &Value, given: &Value) -> Vec<(Value, String)> {
 }
 
 /// By what is sent, or by what is shown
-fn choose(choices: &[(Value, String)], typed: &str) -> Option<Value> {
+pub(super) fn choose(choices: &[(Value, String)], typed: &str) -> Option<Value> {
     let same = |a: &str| a.eq_ignore_ascii_case(typed);
     choices
         .iter()
@@ -115,7 +119,7 @@ fn choose(choices: &[(Value, String)], typed: &str) -> Option<Value> {
 }
 
 /// The person gave up
-struct GaveUp;
+pub(super) struct GaveUp;
 
 impl Session {
     pub fn action(&self, action: ActionDo) -> Result<Exit> {
@@ -203,7 +207,8 @@ impl Session {
                     "DASHBOARD_ACTION_NOT_FOUND"
                     | "DASHBOARD_ACTION_ROW_GONE"
                     | "DASHBOARD_ACTION_NOT_OFFERED" => {
-                        "The card has no such action now (`action list <worker>` tells them)".into()
+                        "The card has no such action now (`worker dashboard action list <worker>` tells them)"
+                            .into()
                     }
                     "DASHBOARD_ACTION_RUNNING" if message.is_empty() => {
                         "It runs for that card already".into()
@@ -288,7 +293,7 @@ impl Session {
         self.fields(fields, &ask["values"], &ask["choices"], "")
     }
 
-    fn fields(
+    pub(super) fn fields(
         &self,
         fields: &Map<String, Value>,
         values: &Value,
@@ -341,25 +346,42 @@ impl Session {
                 .note(&format!("  and {} more", choices.len() - CHOICES));
         }
         let (kind, is_list) = (text(field, "type"), field["isArray"] == true);
-        let begin = typed_as(if value.is_null() {
+        let own = if value.is_null() {
             &field["default"]
         } else {
             value
-        });
+        };
+        let begin = typed_as(own);
         let hint = match (kind.as_str(), is_list) {
             ("boolean", _) => " (yes or no)",
             (_, true) => " (commas between)",
             _ => "",
         };
         let is_needed = field["required"] == true;
+        /* It is not shown, so what it has is kept but by another typed */
+        let is_kept = kind == "secret" && !own.is_null();
+        let hint = if is_kept {
+            " (an empty line keeps what it has)"
+        } else {
+            hint
+        };
         let mark = if is_needed { "*" } else { "" };
         let ask = format!("{}{mark}{hint}: ", clean(label));
         loop {
-            let Some(typed) = self.out.ask(&ask, &begin) else {
+            /* A secret is seen by no one, the one it had neither */
+            let typed = if kind == "secret" {
+                ask_hidden(&ask).ok()
+            } else {
+                self.out.ask(&ask, &begin)
+            };
+            let Some(typed) = typed else {
                 return Ok(Err(GaveUp));
             };
             let typed = typed.trim().to_owned();
             if typed.is_empty() {
+                if is_kept {
+                    return Ok(Ok(own.clone()));
+                }
                 if is_needed {
                     self.out.note("It is needed");
                     continue;

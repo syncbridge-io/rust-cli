@@ -2,22 +2,35 @@
 //! they happen, their logs and dashboards followed
 
 mod actions;
+mod allowed;
 mod care;
 mod channels;
 mod contract;
 mod dashboard;
 mod editor;
+mod footer;
+mod help;
+mod history;
+mod learned;
+mod library;
+mod list;
 mod live;
 mod manage;
+mod moving;
 mod packages;
+mod pairing;
+mod plugin_actions;
+mod plugins;
 mod prompt;
 mod screen;
 mod settings;
 mod socket;
 mod system;
 mod terminal;
+mod users;
 mod values;
 mod versions;
+mod welcome;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
@@ -32,7 +45,7 @@ use clap::error::ErrorKind;
 use clap::{Parser, ValueEnum};
 use crossterm::cursor::MoveTo;
 use crossterm::execute;
-use crossterm::terminal::{Clear, ClearType};
+use crossterm::terminal::{Clear, ClearType, size};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use ureq::http::Method;
@@ -40,23 +53,26 @@ use ureq::http::Method;
 use crate::cli::Cli;
 use crate::signin::{self, SignedIn};
 use care::Care;
+use learned::Learned;
 use live::Live;
 use prompt::{
-    Assistant, DashboardDo, Do, Held, Installed, Line, LogDo, LogOf, Of, Other, WorkerDo,
+    Assistant, DashboardDo, Do, Held, HistoryDo, Line, LogDo, LogOf, Of, Other, WorkerDo, WorkersDo,
 };
 use sbcommon::api::{
     Api, Does, SIGN_IN_PREFIX, TOKEN_PREFIX, encode, engine_address, list_of, names_an_engine,
     wait_for,
 };
-use sbcommon::args::{Control, Level, LogPick, Which};
+use sbcommon::args::{Control, Level, LogPick, Which, by_its_new_name, of_its_owner, renamed};
 use sbcommon::error::{Exit, Failure, Result};
-use sbcommon::logs::{line_of, start_of};
-use sbcommon::look;
+use sbcommon::logs::{end_of, line_of, order_of, start_of};
+use sbcommon::look::{self, Look, Row};
 use sbcommon::output::{Out, changed, clean, short, text};
 use sbcommon::pace::paced;
+use sbcommon::sheet::{self, Sheet};
 use sbcommon::update::Updates;
-use sbcommon::workers::{RUNNING, Reach, begin_and_watch, chosen, find, tell};
+use sbcommon::workers::{RUNNING, Reach, asks_of, begin_and_watch, chosen, find, name_of, tell};
 use socket::{Asker, News, Socket};
+use welcome::Welcome;
 
 /// How many times a password is asked for
 const TRIES: usize = 3;
@@ -219,6 +235,7 @@ pub fn run(out: Out, args: &Cli, updates: Arc<Updates>) -> Result<Exit> {
         heed_signals();
     }
 
+    let busy = sbcommon::busy::begin();
     let live = Live::new(out);
     let asker: Arc<OnceLock<Asker>> = Arc::default();
     let socket = Socket::open(api.clone(), {
@@ -230,6 +247,7 @@ pub fn run(out: Out, args: &Cli, updates: Arc<Updates>) -> Result<Exit> {
         live.listen(&socket.asker())?;
         Ok(socket)
     });
+    drop(busy);
     let ended = match opened {
         Ok(socket) => {
             let session = Session {
@@ -342,6 +360,8 @@ fn sign_out(api: &Api) {
 /// What a command ended the prompt with, if it did
 enum Then {
     GoOn,
+    /// What was typed before is forgotten
+    Forget,
     Leave,
 }
 
@@ -356,13 +376,57 @@ impl Session {
             .iter()
             .filter(|w| RUNNING.contains(&text(w, "status").as_str()))
             .count();
-        self.out.note(&format!(
-            "Connected to {} as {}. Workers: {}, running: {run}\n\
-             \"help\" lists the commands, Tab completes them. \"exit\" ends the connection.",
-            self.name,
-            text(user, "username"),
-            workers.len(),
-        ));
+        let user = clean(&text(user, "username"));
+        let welcome = Welcome {
+            name: &self.name,
+            user: &user,
+            workers: workers.len(),
+            run,
+        };
+        let logo = if self.person && terminal::can() {
+            let _ = terminal::begin_anew();
+            size().ok()
+        } else {
+            None
+        };
+        match logo.and_then(|(w, h)| welcome.with_logo((w.into(), h.into()))) {
+            Some(rows) => rows.iter().for_each(|row| self.out.note_row(row)),
+            None => self.out.note(&welcome.plain()),
+        }
+        self.tell_waiting(&workers);
+    }
+
+    /// What waits for an approval. The plugins are asked for beside, where a
+    /// person is there: no one waits for it
+    fn tell_waiting(&self, workers: &[Value]) {
+        const MOST: usize = 5;
+        let asking: Vec<_> = workers
+            .iter()
+            .map(|w| (name_of(w), asks_of(w)))
+            .filter(|(_, asks)| !asks.is_empty())
+            .collect();
+        for (name, asks) in asking.iter().take(MOST) {
+            self.out.note(&format!(
+                "{name}: waits for approval of {asks} (`worker permission list {}`)",
+                prompt::typed(name)
+            ));
+        }
+        if asking.len() > MOST {
+            let more = asking.len() - MOST;
+            self.out
+                .note(&format!("{more} more workers wait for an approval"));
+        }
+        if self.person {
+            let (api, live) = (self.api.clone(), self.live.clone());
+            std::thread::spawn(move || {
+                for waits in plugins::waiting(&api) {
+                    live.tell_line(&waits);
+                }
+                if let Some(waits) = moving::waiting(&api) {
+                    live.tell_line(&waits);
+                }
+            });
+        }
     }
 
     fn prompt(&self) -> Result<Exit> {
@@ -396,49 +460,62 @@ impl Session {
     /// Names asked for at the first Tab that needs them, and again once a
     /// command has run
     fn assistant(&self) -> Assistant {
-        let packages: Arc<Mutex<Option<Vec<Installed>>>> = Arc::default();
-        let installed = {
-            let (api, link, kept) = (self.api.clone(), self.live.clone(), packages.clone());
-            move || {
-                let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-                if kept.is_none() && link.connected() {
-                    *kept = manage::installed(&api).ok();
-                }
-                kept.clone().unwrap_or_default()
-            }
+        let packages = {
+            let (api, link) = (self.api.clone(), self.live.clone());
+            Learned::new(move |(): &()| {
+                let connected = link.connected();
+                connected.then(|| manage::installed(&api).ok()).flatten()
+            })
         };
-        let named: Arc<Mutex<HashMap<Of, Vec<Other>>>> = Arc::default();
-        let others = {
-            let (api, link, kept) = (self.api.clone(), self.live.clone(), named.clone());
-            move |of: Of| {
-                let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-                if !kept.contains_key(&of) && link.connected() {
-                    let names = match &of {
-                        Of::Channels(said) => find(&link.workers(), said)
-                            .map(|w| channels::names(&api, &text(&w, "id")))
-                            .unwrap_or_default(),
-                        Of::Variables | Of::Secrets => values::names(&api, &of),
-                        Of::Versions => versions::names(&api),
-                        Of::Facet(of) => {
-                            let found = packages::facets(&api, of);
-                            found.into_iter().map(Other::named).collect()
-                        }
-                        Of::Settings => settings::names(&api),
-                    };
-                    kept.insert(of.clone(), names);
+        let named = {
+            let (api, link) = (self.api.clone(), self.live.clone());
+            Learned::new(move |of: &Of| {
+                if !link.connected() {
+                    return None;
                 }
-                kept.get(&of).cloned().unwrap_or_default()
-            }
+                let of_worker = |said: &str, names: &dyn Fn(&Value, &str) -> Vec<Other>| {
+                    find(&link.workers(), said)
+                        .map(|w| names(&w, &text(&w, "id")))
+                        .unwrap_or_default()
+                };
+                Some(match of {
+                    Of::Channels(said) => of_worker(said, &|_, id| channels::names(&api, id)),
+                    Of::Targets(said) => of_worker(said, &|_, id| allowed::targets(&api, id)),
+                    Of::Waiting(said) => of_worker(said, &|_, id| allowed::ids(&api, id, true)),
+                    Of::Answered(said) => of_worker(said, &|_, id| allowed::ids(&api, id, false)),
+                    Of::Plugins => plugins::names(&api),
+                    Of::PluginActions(plugin) => plugin_actions::names(&api, plugin),
+                    Of::Answers(plugin) => plugin_actions::choices(&api, plugin),
+                    Of::Variables | Of::Secrets => values::names(&api, of),
+                    Of::Versions => versions::names(&api),
+                    Of::Facet(of) => {
+                        let found = packages::facets(&api, of);
+                        found.into_iter().map(Other::named).collect()
+                    }
+                    Of::Settings => settings::names(&api),
+                    Of::Apps => library::names(&api, prompt::Kind::App),
+                    Of::Components => library::names(&api, prompt::Kind::Component),
+                    Of::Users => users::names(&api),
+                    Of::Restored => pairing::names(&api),
+                })
+            })
         };
         let live = self.live.clone();
+        let (installed, others) = (packages.clone(), named.clone());
         Assistant {
             commands: prompt::commands(),
             workers: Box::new(move || live.named()),
-            packages: Box::new(installed),
-            others: Box::new(others),
+            packages: Box::new(move |waits| match waits {
+                true => installed.wait(&()),
+                false => installed.peek(&()),
+            }),
+            others: Box::new(move |of, waits| match waits {
+                true => others.wait(&of),
+                false => others.peek(&of),
+            }),
             forgets: Box::new(move || {
-                *packages.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                packages.forget();
+                named.forget();
             }),
             color: look::on_stdout(),
         }
@@ -474,10 +551,11 @@ impl Session {
                 kept: false,
             };
         }
-        let ended = self.obey(line);
+        let ended = self.obey_into(line);
         /* No secret is kept, not even in this run's history */
         let typed = |e: &Failure| e.code.as_deref() == Some(sbcommon::settings::SECRET_TYPED);
-        let kept = !prompt::split(line).is_ok_and(|words| prompt::tells_a_secret(&words))
+        let kept = !prompt::split(prompt::command_of(line))
+            .is_ok_and(|words| prompt::tells_a_secret(&words))
             && !ended.as_ref().is_err_and(typed);
         changed();
         match ended {
@@ -493,9 +571,66 @@ impl Session {
         }
     }
 
+    /// Its answer goes to a file, if the line tells one: `workers list > a.json`
+    fn obey_into(&self, line: &str) -> Result<(Then, Exit)> {
+        let command = prompt::command_of(line);
+        let words = prompt::split(command).map_err(Failure::usage)?;
+        if prompt::tells_a_secret(&words) {
+            return self.obey(command);
+        }
+        let reads = prompt::is_written(&words) == Ok(false);
+        let _stops = reads.then(|| sbcommon::api::stops_when(interrupted));
+        let Some(into) = prompt::into_of(line).map_err(Failure::usage)? else {
+            return self.obey(line);
+        };
+        if words.is_empty() {
+            return Err(Failure::usage(
+                "The command comes first: workers list > workers.json",
+            ));
+        }
+        let live = prompt::is_written(&words).map_err(Failure::usage)?;
+        let path = manage::path_of(into.file.as_ref());
+        let shown = path.display();
+        if path.is_dir() {
+            return Err(Failure::usage(format!("{shown} is a folder")));
+        }
+        if !into.after
+            && path.exists()
+            && !self
+                .out
+                .confirm(&format!("{shown} is there already. Write over it?"))?
+        {
+            return Ok((Then::GoOn, Exit::Failed));
+        }
+        let mut session = self.clone();
+        let kind = path.extension().and_then(|e| e.to_str());
+        session.out.json |=
+            kind.is_some_and(|k| k.eq_ignore_ascii_case("json") || k.eq_ignore_ascii_case("jsonl"));
+        let sheet = Sheet::new(path.clone(), into.after, live);
+        let ended = sheet::write_to(Some(sheet.clone()), || session.obey(command))?;
+        /* A live log tells it as it ends */
+        if !live {
+            self.written(&sheet)?;
+        }
+        Ok(ended)
+    }
+
+    fn written(&self, sheet: &Sheet) -> Result<()> {
+        let lines = match sheet.end()? {
+            1 => "1 line".to_owned(),
+            n => format!("{n} lines"),
+        };
+        self.out
+            .note(&format!("{}: {lines} written", sheet.path().display()));
+        Ok(())
+    }
+
     fn obey(&self, line: &str) -> Result<(Then, Exit)> {
         let words = prompt::split(line).map_err(Failure::usage)?;
         let line = match Line::try_parse_from(&words) {
+            Ok(_) if prompt::tells_a_secret(&words) => {
+                return Err(Failure::usage(prompt::not_typed(&words)));
+            }
             Ok(line) => line,
             Err(e) => {
                 let exit = match e.kind() {
@@ -504,53 +639,82 @@ impl Session {
                     ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => Exit::Usage,
                     _ => return Err(Failure::usage(prompt::wrong(&e, &words))),
                 };
-                self.out.help(&e.render());
+                self.tells_help(&words);
                 return Ok((Then::GoOn, exit));
             }
         };
         let exit = match line.command {
+            Do::Workers { action } => match action {
+                WorkersDo::List(like) => self.workers(&like),
+                WorkersDo::Live(like) => self.workers_live(&like)?,
+                WorkersDo::Template { app, save } => self.template(&app, save.as_deref())?,
+                WorkersDo::Create(new) => self.create(&new)?,
+                WorkersDo::Start(which) => self.control(Control::Start, &which)?,
+                WorkersDo::Stop(which) => self.control(Control::Stop, &which)?,
+                WorkersDo::Restart(which) => self.control(Control::Restart, &which)?,
+                WorkersDo::Install(which) => self.care(Care::Install, &which)?,
+                WorkersDo::Reinstall(which) => self.care(Care::Reinstall, &which)?,
+                WorkersDo::Update(which) => self.care(Care::Update, &which)?,
+                WorkersDo::Migrate(which) => self.care(Care::Migrate, &which)?,
+            },
             Do::Worker { action } => match action {
-                WorkerDo::List => self.workers(),
                 WorkerDo::Show { worker } => self.show(&worker)?,
-                WorkerDo::Start(which) => self.control(Control::Start, &which)?,
-                WorkerDo::Stop(which) => self.control(Control::Stop, &which)?,
-                WorkerDo::Restart(which) => self.control(Control::Restart, &which)?,
-                WorkerDo::Create { file } => self.create(&file)?,
-                WorkerDo::Delete { worker } => self.delete(&worker)?,
+                WorkerDo::Start(one) => self.control(Control::Start, &one.into())?,
+                WorkerDo::Stop(one) => self.control(Control::Stop, &one.into())?,
+                WorkerDo::Restart(one) => self.control(Control::Restart, &one.into())?,
                 WorkerDo::Autostart { worker, turn } => self.autostart(&worker, turn)?,
                 WorkerDo::Set {
                     worker,
                     what,
                     value,
                 } => self.set_own(&worker, what, &value)?,
+                WorkerDo::Usage { worker } => self.usage(&worker)?,
                 WorkerDo::ApplyLimits { worker } => self.apply_limits(&worker)?,
-                WorkerDo::Install(which) => self.care(Care::Install, &which)?,
-                WorkerDo::Reinstall(which) => self.care(Care::Reinstall, &which)?,
-                WorkerDo::Update(which) => self.care(Care::Update, &which)?,
-                WorkerDo::Migrate(which) => self.care(Care::Migrate, &which)?,
+                WorkerDo::Install(one) => self.care(Care::Install, &one.into())?,
+                WorkerDo::Reinstall(one) => self.care(Care::Reinstall, &one.into())?,
+                WorkerDo::Update(one) => self.care(Care::Update, &one.into())?,
+                WorkerDo::Migrate(one) => self.care(Care::Migrate, &one.into())?,
+                WorkerDo::Delete { worker } => self.delete(&worker)?,
+                WorkerDo::Log { action } => match action {
+                    LogDo::Show(of) => self.log(&of.into(), false, &interrupted)?,
+                    LogDo::Live(of) => self.follow(of.into())?,
+                    LogDo::Clear { worker, channel } => {
+                        self.clear_log(Some(&worker), channel.as_deref())?
+                    }
+                    LogDo::Channel { action } => self.channel(action)?,
+                },
+                WorkerDo::Profile { action } => self.profile(action)?,
+                WorkerDo::Dashboard { action } => match action {
+                    DashboardDo::Show { worker } => {
+                        dashboard::run(self, &self.find(&worker)?, true)?
+                    }
+                    DashboardDo::Live { worker } => {
+                        dashboard::run(self, &self.find(&worker)?, false)?
+                    }
+                    DashboardDo::Action { action } => self.action(action)?,
+                },
+                WorkerDo::Permission { action } => self.permission(action)?,
             },
-            Do::Log { action } => match action {
-                LogDo::Show(args) => self.log(&args, false, &interrupted)?,
-                LogDo::Follow(args) => self.follow(args)?,
-                LogDo::Clear(args) => self.clear_log(&args)?,
-            },
-            Do::Channel { action } => self.channel(action)?,
-            Do::Profile { action } => self.profile(action)?,
             Do::Package { action } => self.package(action)?,
+            Do::User { action } => self.user(action)?,
+            Do::Console { action } => self.pairing(action)?,
+            Do::Password => self.password()?,
             Do::Variable { action } => self.variable(action)?,
             Do::Secret { action } => self.secret(action)?,
+            Do::Plugin { action } => self.plugin(action)?,
             Do::Setting { action } => self.setting(action)?,
             Do::System { action } => self.system(action)?,
-            Do::Version { action } => self.version(action)?,
-            Do::Dashboard { action } => {
-                let (worker, once) = match action {
-                    DashboardDo::Show { worker } => (worker, true),
-                    DashboardDo::Follow { worker } => (worker, false),
-                };
-                dashboard::run(self, &self.find(&worker)?, once)?
-            }
-            Do::Action { action } => self.action(action)?,
             Do::Awake { time } => self.awake(time)?,
+            Do::Live { off } => {
+                let name = self.followed();
+                let ends = off.is_some() && self.follow_no_more();
+                self.out.note(&match name {
+                    Some(name) if ends => format!("Ended: the live log of {name}"),
+                    Some(name) if off.is_none() => format!("Live log of {name}"),
+                    _ => "No log is live".into(),
+                });
+                Exit::Done
+            }
             Do::Login => self.login()?,
             Do::Help { command } => self.help(&command)?,
             Do::Clear => {
@@ -560,6 +724,13 @@ impl Session {
                     let _ = execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0));
                 }
                 Exit::Done
+            }
+            Do::History {
+                action: HistoryDo::Clear,
+            } => {
+                history::clear()?;
+                self.out.note("The saved commands are cleared");
+                return Ok((Then::Forget, Exit::Done));
             }
             Do::Exit => return Ok((Then::Leave, Exit::Done)),
         };
@@ -593,12 +764,18 @@ impl Session {
 
     /// Another user may have signed in, who is given another host, or none
     fn login(&self) -> Result<Exit> {
-        let console = self.console()?;
-        let known = self.api.cookie();
+        let console = self.console().map_err(|e| {
+            Failure::usage(format!(
+                "{}. To go on as another, exit, and connect with `--user <name>`",
+                e.message
+            ))
+        })?;
         console.login(&self.out, interrupted)?;
-        self.api.renew(&known)?;
-        let user = contract::greeted(&self.api, &self.name)?;
+        let entered = self.api.enter_anew();
+        /* The socket is the one's before, whether this one may enter or not */
         self.asker.open_again();
+        entered?;
+        let user = contract::greeted(&self.api, &self.name)?;
         self.out.tell(&format!(
             "Goes on with {} as {}",
             self.name,
@@ -607,64 +784,38 @@ impl Session {
         Ok(Exit::Done)
     }
 
+    /// A page of its own between what was told and what comes, for a person
+    fn tells_help(&self, words: &[String]) -> bool {
+        let width = terminal::is_on().then(terminal::width);
+        let Some(told) = help::of(&prompt::commands(), words, width) else {
+            return false;
+        };
+        let told = match width {
+            Some(_) => Row::default()
+                .lines("\n", Look::Plain)
+                .with(told)
+                .lines("\n", Look::Plain),
+            None => told,
+        };
+        self.out.row(&told);
+        true
+    }
+
     fn help(&self, command: &[String]) -> Result<Exit> {
-        if command.is_empty() {
-            self.out.row(&prompt::overview());
+        if self.tells_help(command) {
             return Ok(Exit::Done);
         }
-        let mut all = prompt::commands();
-        let mut found = &mut all;
-        for name in command {
-            found = found.find_subcommand_mut(name).ok_or_else(|| {
-                let said = command.join(" ");
-                Failure::usage(format!("No command \"{said}\": \"help\" lists them"))
-            })?;
-        }
-        self.out.help(&found.render_help());
-        Ok(Exit::Done)
+        let commands = prompt::commands();
+        let now = by_its_new_name(&commands, command);
+        let now = now.or_else(|| of_its_owner(&commands, &renamed(command)));
+        Err(Failure::usage(now.unwrap_or_else(|| {
+            let said = command.join(" ");
+            format!("No command \"{said}\": \"help\" lists them")
+        })))
     }
 
     fn find(&self, said: &str) -> Result<Value> {
         find(&self.live.workers(), said)
-    }
-
-    fn workers(&self) -> Exit {
-        if !self.live.connected() {
-            self.out.note("Not connected: as it was last");
-        }
-        let workers = self.live.workers();
-        if self.out.json {
-            self.out.json(&Value::Array(workers));
-            return Exit::Done;
-        }
-        if workers.is_empty() {
-            self.out.line("No workers");
-            return Exit::Done;
-        }
-        let rows: Vec<Vec<String>> = workers
-            .iter()
-            .map(|w| {
-                /* What it does now, in its own words; else what is wrong */
-                let now: Vec<_> = [text(&w["glance"], "text"), text(&w["activity"], "text")]
-                    .into_iter()
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                let runs = RUNNING.contains(&text(w, "status").as_str());
-                let now = if runs && !now.is_empty() {
-                    now.join(" · ")
-                } else {
-                    short(&sbcommon::workers::problem_of(w), 60)
-                };
-                vec![
-                    text(w, "displayName"),
-                    text(w, "status"),
-                    now,
-                    text(w, "id"),
-                ]
-            })
-            .collect();
-        self.out.table(&["NAME", "STATE", "NOW", "ID"], &rows);
-        Exit::Done
     }
 
     fn show(&self, said: &str) -> Result<Exit> {
@@ -733,7 +884,12 @@ impl Session {
         wait_for(&self.api, interrupted, ask)
     }
 
+    /// The command line does not tell the host: a question does, for no other
+    /// one's to be answered
     fn confirm(&self, question: &str) -> Result<bool> {
+        if terminal::is_on() && !question.contains(&self.name) {
+            return self.out.confirm(&format!("{}: {question}", self.name));
+        }
         self.out.confirm(question)
     }
 
@@ -763,16 +919,24 @@ impl Session {
     }
 
     /// Where the command line stays, one goes on typing while the log comes
-    fn follow(&self, args: LogOf) -> Result<Exit> {
+    pub fn follow(&self, args: LogOf) -> Result<Exit> {
+        let sheet = sheet::now();
         if !terminal::is_on() {
-            return self.log(&args, true, &interrupted);
+            let ended = self.log(&args, true, &interrupted)?;
+            if let Some(sheet) = &sheet {
+                self.written(sheet)?;
+            }
+            return Ok(ended);
         }
         let mut name = match &args.worker {
             Some(worker) => sbcommon::workers::name_of(&self.find(worker)?),
-            None => "SyncBridge's own log".into(),
+            None => "SyncBridge itself".into(),
         };
         if let Some(channel) = &args.channel {
             name += &format!(" ({channel})");
+        }
+        if let Some(sheet) = &sheet {
+            name += &format!(" > {}", sheet.path().display());
         }
         /* One at a time: the lines do not tell whose they are */
         self.follow_no_more();
@@ -780,7 +944,9 @@ impl Session {
         let (session, stopped) = (self.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
             let stopped = || stopped.load(Ordering::Relaxed);
-            if let Err(e) = session.log(&args, true, &stopped) {
+            let ended = sheet::write_to(sheet.clone(), || session.log(&args, true, &stopped));
+            let ended = ended.and_then(|_| sheet.map_or(Ok(()), |s| session.written(&s)));
+            if let Err(e) = ended {
                 session.out.failure(&e);
             }
         });
@@ -815,7 +981,7 @@ impl Session {
         was
     }
 
-    fn log(&self, args: &LogOf, follow: bool, stopped: &dyn Fn() -> bool) -> Result<Exit> {
+    pub fn log(&self, args: &LogOf, follow: bool, stopped: &dyn Fn() -> bool) -> Result<Exit> {
         let source = match &args.worker {
             Some(worker) => {
                 let id = text(&self.find(worker)?, "id");
@@ -832,7 +998,12 @@ impl Session {
         let mut log = Follow {
             session: self,
             pick,
-            way: args.direction.and_then(|w| w.to_possible_value()),
+            ways: args
+                .direction
+                .iter()
+                .filter_map(ValueEnum::to_possible_value)
+                .collect(),
+            end: end_of(&args.span)?,
             component: args.component.as_deref(),
             source: source.clone(),
             from: start.as_deref().and_then(|s| s.parse().ok()),
@@ -841,7 +1012,7 @@ impl Session {
             last: None,
             stopped,
         };
-        log.history(start.as_deref(), pick.lines as usize)?;
+        log.history(start.as_deref(), order_of(&args.span), pick.lines as usize)?;
         if !follow {
             return Ok(Exit::Done);
         }
@@ -849,9 +1020,13 @@ impl Session {
             self.out.failure(&e);
         }
         if !self.out.json && !terminal::is_on() {
-            self.out.note("Following: Ctrl-C goes back to the prompt");
+            self.out.note("Live: Ctrl-C goes back to the prompt");
         }
-        while !stopped() {
+        let sheet = sheet::now();
+        if let Some(sheet) = &sheet {
+            sheet.begin();
+        }
+        while !stopped() && !sheet.as_ref().is_some_and(|s| s.is_lost()) {
             match news.recv_timeout(Duration::from_millis(100)) {
                 Ok(News::Event(name, record)) if source.tells(&name, &record) => {
                     log.live(&record);
@@ -976,7 +1151,9 @@ struct Follow<'a> {
     pick: &'a LogPick,
     source: Source,
     /// `in`, `out` or `info`, of a channel's
-    way: Option<PossibleValue>,
+    ways: Vec<PossibleValue>,
+    /// `--until`
+    end: Option<String>,
     component: Option<&'a str>,
     /// `--since`
     from: Option<Timestamp>,
@@ -1005,8 +1182,12 @@ impl Follow<'_> {
         if let Some(words) = &self.pick.search {
             options["search"] = json!(words);
         }
-        if let Some(way) = &self.way {
-            options["direction"] = json!([way.get_name()]);
+        if let Some(end) = &self.end {
+            options["end"] = json!(end);
+        }
+        if !self.ways.is_empty() {
+            let ways = self.ways.iter().map(PossibleValue::get_name);
+            options["direction"] = ways.collect();
         }
         if let Some(component) = self.component {
             options["component"] = json!(component);
@@ -1029,9 +1210,11 @@ impl Follow<'_> {
         }
     }
 
-    fn history(&mut self, start: Option<&str>, limit: usize) -> Result<()> {
-        let mut records = self.ask(start, "desc", limit)?;
-        records.reverse();
+    fn history(&mut self, start: Option<&str>, order: &str, limit: usize) -> Result<()> {
+        let mut records = self.ask(start, order, limit)?;
+        if order == "desc" {
+            records.reverse();
+        }
         self.sync(&records);
         Ok(())
     }
@@ -1099,7 +1282,7 @@ impl Follow<'_> {
         } else {
             if let Some(skipped) = r["skipped"].as_u64() {
                 out.note(&format!(
-                    "{skipped} before this one came too fast to be shown: `log show` tells them"
+                    "{skipped} before this one came too fast to be shown: `worker log show` tells them"
                 ));
             }
             if r["direction"].is_string() {
@@ -1128,10 +1311,11 @@ impl Follow<'_> {
         let words = self.pick.search.as_deref().unwrap_or_default();
         let said = format!("{} {}", text(r, "message"), text(r, "details")).to_lowercase();
         severe
-            && self
-                .way
-                .as_ref()
-                .is_none_or(|w| text(r, "direction") == w.get_name())
+            && (self.ways.is_empty()
+                || self
+                    .ways
+                    .iter()
+                    .any(|w| text(r, "direction") == w.get_name()))
             && self.component.is_none_or(|c| text(r, "component") == c)
             && words
                 .to_lowercase()

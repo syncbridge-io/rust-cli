@@ -12,6 +12,7 @@ publish.workspace = true
 # A release is signed: the one rustls has
 aws-lc-rs.workspace = true
 base64.workspace = true
+crossterm.workspace = true
 clap.workspace = true
 jiff.workspace = true
 rpassword.workspace = true
@@ -26,7 +27,6 @@ ureq.workspace = true
 keyring = { version = "3.6", features = ["apple-native"] }
 
 [target.'cfg(windows)'.dependencies]
-crossterm.workspace = true
 keyring = { version = "3.6", features = ["windows-native"] }
 
 # In Rust alone, so that no libdbus is needed

@@ -15,6 +15,32 @@ pub fn shown(text: &str, utc: bool) -> String {
         .to_string()
 }
 
+/// Since then, in its two greatest units: `3 d 4 h`. None where it is not
+/// told, or this machine's clock is behind the one that tells it
+pub fn lasted(from: &str, now: Timestamp) -> String {
+    let Ok(from) = from.parse::<Timestamp>() else {
+        return String::new();
+    };
+    let s = now.as_second() - from.as_second();
+    let two = |much: i64, unit, less: i64, small| match less {
+        0 => format!("{much} {unit}"),
+        less => format!("{much} {unit} {less} {small}"),
+    };
+    match s {
+        ..0 => String::new(),
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s / 60),
+        3600..86400 => two(s / 3600, "h", s % 3600 / 60, "min"),
+        _ => two(s / 86400, "d", s % 86400 / 3600, "h"),
+    }
+}
+
+/// Not over yet, by this machine's clock
+pub fn is_to_come(text: &str) -> bool {
+    text.parse::<Timestamp>()
+        .is_ok_and(|t| t > Timestamp::now())
+}
+
 /// `30s`, `10m`, `2h`, `1d`
 pub fn span(text: &str) -> Option<Span> {
     let text = text.trim();
@@ -81,6 +107,22 @@ mod tests {
         assert!(at("2026-12-02T10:00").is_some());
         for wrong in ["", "10", "m", "-5m", "0s", "ten", "5ç"] {
             assert_eq!(at(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn tells_how_long_it_lasts() {
+        let now: Timestamp = "2026-12-27T10:00:00Z".parse().unwrap();
+        for (from, told) in [
+            ("2026-12-27T09:59:15Z", "45 s"),
+            ("2026-12-27T09:47:10Z", "12 min"),
+            ("2026-12-27T08:55:00+03:00", "4 h 5 min"),
+            ("2026-12-26T10:00:00Z", "1 d"),
+            ("2026-12-24T05:30:00Z", "3 d 4 h"),
+            ("2026-12-27T10:00:09Z", ""),
+            ("", ""),
+        ] {
+            assert_eq!(lasted(from, now), told, "{from}");
         }
     }
 
