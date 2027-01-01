@@ -36,7 +36,8 @@ Each program has a version of its own.
   The private key is never in the repository, a log or an argument.
 - A change is never sent again when no answer came: it ends with exit code 6. `Does::Change` and
   `Does::Read` in `crates/common/src/api.rs` tell them apart, by operation and not by HTTP method.
-- Nothing is guessed: a host or worker name that more than one has is refused.
+- Nothing is guessed: a host or worker name that more than one has is refused. An approval is given to what
+  the engine tells waits for one, never to what was typed, and is told whole before it is asked.
 - What the API tells is cleaned of control characters before it reaches a terminal. Colors come from
   `crates/common/src/look.rs` alone, which paints after it cleans, and repeat what the words say.
 - `sbgate` goes to an engine directly on this machine alone (`engine_address`): only there is a
@@ -47,8 +48,27 @@ Each program has a version of its own.
 - `src/session/terminal.rs` alone writes to the terminal while the command line stands (`Shows` in
   `crates/common/src/output.rs`), and one thread alone reads its keys (`screen.rs`). Who draws the whole
   screen borrows it (`terminal::lend`). To see it by hand: the ignored test `stays`.
-- A command is an object, in the singular, and an action: `worker list`, `log follow`. An option never
-  turns a reading into a change. The two programs name a thing alike.
+- What takes long is seen to go on: at the prompt the screen tells the command that runs (`Runs` in `screen.rs`),
+  elsewhere `crates/common/src/busy.rs` does on stderr, for a person at a terminal alone. After Ctrl-C a command
+  that only reads sends no further request (`stops_when` in `api.rs`); a change goes on to its end.
+- A command is an object, in the singular, and an action: `package list`. At the root is what the host
+  has; what belongs to one of these is under its owner, as deep as it belongs: `worker log channel list`, `system version list`. One typed
+  without its owner is told its place, read from the tree (`of_its_owner`). An option
+  never tells whose it is, nor turns a reading into a change. The two programs name a thing alike. Workers alone have two objects, as
+  the web UI has two pages: `workers` is the list and what is done to more than one (`--all`), `worker` is
+  always one.
+- Help is drawn by `crates/common/src/help.rs` alone, from the commands' definitions. A command's doc
+  comment begins with one line of at most 64 characters, in the imperative, as git's and docker's do ("Start a worker"):
+  the lists and completion show that alone. What else is to be known goes in paragraphs below it, which its page shows.
+  A parameter is told in a few words ("Worker name or ID"). What narrows a list is "Filter by group", never "this group":
+  an option does not point at its own value. A command and its text use one verb (`remove`: "Remove a variable"), and what is
+  live is "Follow". A command with many options has 2 to 4 examples, each below a `# ` line that says what it does. What is told is what the engine does, as its API's own texts
+  say it (`packages/syncbridge/engine/src/app/api-http` in `syncbridge`), in plain English and not in this file's style.
+  A test refuses what breaks this; `cargo test -p sbgate --bin sbgate reads -- --ignored --nocapture` writes every page.
+- What is typed at the prompt is kept in a file by `crates/sbgate/src/session/history.rs` alone, and only what `is_kept` takes:
+  a new command or option that may be given a secret is refused there.
+- `>` at the prompt writes an answer to a file (`crates/common/src/sheet.rs`): of what only reads (`WRITTEN` in
+  `prompt.rs`), since a change tells what it asks about before it asks. A new reading's name goes there.
 - The prompt's commands are defined once (`crates/sbgate/src/session/prompt.rs`, those `sbconsole` has
   too in `crates/common/src/args.rs`): help, completion and hints are read from
   there. What the socket's thread does never waits for an answer of the socket.
